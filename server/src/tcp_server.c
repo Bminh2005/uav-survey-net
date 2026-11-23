@@ -3,24 +3,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <errno.h>
+#include <math.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <pthread.h>
-#include <math.h>
-#include <time.h>
 
-#define COLOR_RESET   "\033[0m"
-#define COLOR_GREEN   "\033[1;32m"
-#define COLOR_CYAN    "\033[1;36m"
-#define COLOR_YELLOW  "\033[1;33m"
-#define COLOR_RED     "\033[1;31m"
-#define COLOR_MAGENTA "\033[1;35m"
-
-#define BUFFER_SIZE 2048
-#define METERS_PER_DEG 100000.0f // 1 độ = 100,000m
-
+// Chuyển đổi float giữa Big-Endian (Network) và Host
 float ntohf(float val) {
     uint32_t tmp;
     memcpy(&tmp, &val, sizeof(tmp));
@@ -39,19 +28,19 @@ float htonf(float val) {
     return res;
 }
 
+// Đọc chính xác num_bytes từ TCP socket
 int recv_exact(int sock_fd, void *buffer, size_t num_bytes) {
     size_t total = 0;
     char *ptr = (char *)buffer;
     while (total < num_bytes) {
         ssize_t n = recv(sock_fd, ptr + total, num_bytes - total, 0);
-        if (n <= 0) {
-            return -1;
-        }
+        if (n <= 0) return -1;
         total += n;
     }
     return 0;
 }
 
+// Gửi gói tin nhị phân chuẩn Header + Payload
 static int send_message(int sock_fd, uint8_t msg_type, uint8_t status, const void *payload, uint32_t payload_len) {
     MessageHeader hdr;
     hdr.magic = htons(SYNC_MAGIC);
@@ -66,421 +55,251 @@ static int send_message(int sock_fd, uint8_t msg_type, uint8_t status, const voi
     return 0;
 }
 
-// ======================================================================
-// LUỒNG MÔ PHỎNG VẬT LÝ UAV & PHÁT GÓI TIN UDP TELEMETRY 20Hz (50ms)
-// ======================================================================
-static void *uav_simulation_thread(void *arg) {
+// Luồng phát Telemetry UDP 20Hz (50ms)
+static void *uav_telemetry_thread(void *arg) {
     TcpServer *server = (TcpServer *)arg;
-    float dt = 0.05f; // 50ms = 20Hz
-    uint32_t packet_count = 0;
-
+    uint32_t count = 0;
     struct timespec start_time;
     clock_gettime(CLOCK_MONOTONIC, &start_time);
 
-    printf(COLOR_CYAN "[UDP SIMULATOR] Đã kích hoạt luồng phát Telemetry UDP 20Hz tới cổng %d!\n" COLOR_RESET, server->udp_port);
+    printf("[UDP] Kích hoạt luồng phát Telemetry 20Hz tới cổng %d...\n", server->udp_port);
 
     while (server->running) {
-        usleep(50000); // 50ms
+        usleep(50000); // 50ms = 20Hz
 
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        uint32_t elapsed_ms = (uint32_t)((now.tv_sec - start_time.tv_sec) * 1000 + (now.tv_nsec - start_time.tv_nsec) / 1000000);
+        uint32_t elapsed_ms = (uint32_t)((now.tv_sec - start_time.tv_sec) * 1000 + 
+                                         (now.tv_nsec - start_time.tv_nsec) / 1000000);
 
-        UavSimState *u = &server->uav;
-        pthread_mutex_lock(&u->lock);
+        pthread_mutex_lock(&server->lock);
+        SimpleDrone *d = &server->drone;
 
-        // 1. Cập nhật Pin
-        if (u->alt > 0.5f || u->flight_mode == FLIGHT_MODE_MISSION || u->flight_mode == FLIGHT_MODE_AUTO_RTL) {
-            u->battery = fmaxf(5.0f, u->battery - 0.02f * dt);
-        }
+        // 1. Cập nhật vị trí di chuyển theo mục tiêu
+        if (d->has_target) {
+            float d_lat = d->target_lat - d->lat;
+            float d_lon = d->target_lon - d->lon;
+            float dist = sqrtf(d_lat * d_lat + d_lon * d_lon);
 
-        // 2. Nội suy độ cao (Altitude)
-        float alt_diff = u->target_alt - u->alt;
-        float climb_step = 1.0f * dt; // Tốc độ nâng/hạ 1.0 m/s
-        if (fabsf(alt_diff) <= climb_step) {
-            u->alt = u->target_alt;
-        } else {
-            u->alt += (alt_diff > 0 ? climb_step : -climb_step);
-        }
-
-        if (u->target_alt == 0.0f && u->alt <= 0.02f && u->waypoint_count == 0) {
-            u->alt = 0.0f;
-            u->speed = 0.0f;
-            u->pitch = 0.0f;
-            u->roll = 0.0f;
-            if (u->flight_mode != FLIGHT_MODE_IDLE) {
-                u->flight_mode = FLIGHT_MODE_LANDED;
-            }
-        }
-
-        // 3. Nội suy vị trí ngang theo Waypoint
-        if (u->current_wp_index < u->waypoint_count) {
-            WaypointItem *wp = &u->active_waypoints[u->current_wp_index];
-            u->target_alt = wp->altitude;
-
-            float dx_m = (wp->longitude - u->lon) * METERS_PER_DEG;
-            float dy_m = (wp->latitude - u->lat) * METERS_PER_DEG;
-            float dist_m = hypotf(dx_m, dy_m);
-
-            float fly_speed = fmaxf(0.5f, wp->speed);
-            float step_m = fly_speed * dt;
-
-            if (dist_m <= step_m || dist_m < 0.01f) {
-                // Đã tới điểm này
-                u->lat = wp->latitude;
-                u->lon = wp->longitude;
-                u->current_wp_index++;
-                if (u->current_wp_index >= u->waypoint_count) {
-                    u->waypoint_count = 0;
-                    u->current_wp_index = 0;
-                    u->speed = 0.0f;
-                    u->pitch = 0.0f;
-                    u->roll = 0.0f;
-                    if (u->flight_mode == FLIGHT_MODE_AUTO_RTL) {
-                        u->target_alt = 0.0f; // Hạ cánh khi về tới HOME
-                    }
+            if (dist < 0.00002f) {
+                // Đã tới mục tiêu
+                d->lat = d->target_lat;
+                d->lon = d->target_lon;
+                d->speed = 0.0f;
+                d->has_target = false;
+                if (d->flight_mode == FLIGHT_MODE_AUTO_RTL) {
+                    d->target_alt = 0.0f; // Về tới trạm gốc thì hạ cánh
                 }
             } else {
-                float heading = atan2f(dx_m, dy_m) * 180.0f / (float)M_PI;
-                if (heading < 0) heading += 360.0f;
-                u->yaw = heading;
-                u->speed = fly_speed;
-                u->pitch = -4.0f;
-                u->roll = 1.2f * sinf(elapsed_ms / 300.0f);
+                // Di chuyển một bước nhỏ về phía mục tiêu
+                float step = (dist < 0.000015f) ? dist : 0.000015f;
+                d->lat += (d_lat / dist) * step;
+                d->lon += (d_lon / dist) * step;
+                d->speed = 1.5f;
 
-                u->lon += (dx_m / dist_m * step_m) / METERS_PER_DEG;
-                u->lat += (dy_m / dist_m * step_m) / METERS_PER_DEG;
+                float yaw_deg = atan2f(d_lon, d_lat) * 180.0f / 3.14159f;
+                if (yaw_deg < 0.0f) yaw_deg += 360.0f;
+                d->yaw = yaw_deg;
             }
-        } else {
-            u->speed = fabsf(alt_diff) > 0.01f ? fabsf(alt_diff) / dt : 0.0f;
-            u->pitch = 0.0f;
-            u->roll = 0.0f;
         }
 
-        // Đóng gói TelemetryPayload (34 bytes)
+        // 2. Cập nhật độ cao
+        if (d->alt < d->target_alt) {
+            d->alt += 0.1f;
+            if (d->alt > d->target_alt) d->alt = d->target_alt;
+        } else if (d->alt > d->target_alt) {
+            d->alt -= 0.1f;
+            if (d->alt < d->target_alt) d->alt = d->target_alt;
+        }
+
+        if (d->target_alt == 0.0f && d->alt == 0.0f && !d->has_target) {
+            if (d->flight_mode != FLIGHT_MODE_IDLE) {
+                d->flight_mode = FLIGHT_MODE_LANDED;
+            }
+        }
+
+        // 3. Tiêu hao pin khi đang bay
+        if (d->alt > 0.5f && d->battery > 5) {
+            if (count % 40 == 0) d->battery--;
+        }
+
+        // Đóng gói Payload Telemetry (34 bytes)
         TelemetryPayload telem;
         telem.timestamp_ms = htonl(elapsed_ms);
-        telem.latitude = htonf(u->lat);
-        telem.longitude = htonf(u->lon);
-        telem.altitude = htonf(u->alt);
-        telem.roll = htonf(u->roll);
-        telem.pitch = htonf(u->pitch);
-        telem.yaw = htonf(u->yaw);
-        telem.speed = htonf(u->speed);
-        telem.battery = (uint8_t)roundf(u->battery);
-        telem.flight_mode = u->flight_mode;
+        telem.latitude = htonf(d->lat);
+        telem.longitude = htonf(d->lon);
+        telem.altitude = htonf(d->alt);
+        telem.roll = 0.0f;
+        telem.pitch = 0.0f;
+        telem.yaw = htonf(d->yaw);
+        telem.speed = htonf(d->speed);
+        telem.battery = d->battery;
+        telem.flight_mode = d->flight_mode;
 
-        float curr_lat = u->lat;
-        float curr_lon = u->lon;
-        float curr_alt = u->alt;
-        float curr_spd = u->speed;
-        uint8_t curr_bat = telem.battery;
-        uint8_t curr_mode = u->flight_mode;
+        float cur_lat = d->lat;
+        float cur_lon = d->lon;
+        float cur_alt = d->alt;
+        float cur_spd = d->speed;
+        uint8_t cur_bat = d->battery;
+        uint8_t cur_mode = d->flight_mode;
 
-        pthread_mutex_unlock(&u->lock);
+        pthread_mutex_unlock(&server->lock);
 
-        // Đóng gói hoàn chỉnh [Header 8B + Payload 34B = 42B]
-        uint8_t udp_packet[sizeof(MessageHeader) + sizeof(TelemetryPayload)];
-        MessageHeader *hdr = (MessageHeader *)udp_packet;
+        // Đóng gói hoàn chỉnh: Header (8B) + Payload (34B) = 42B
+        uint8_t packet[sizeof(MessageHeader) + sizeof(TelemetryPayload)];
+        MessageHeader *hdr = (MessageHeader *)packet;
         hdr->magic = htons(SYNC_MAGIC);
         hdr->msg_type = OP_TELEMETRY;
         hdr->status = 0;
         hdr->payload_len = htonl(sizeof(TelemetryPayload));
-        memcpy(udp_packet + sizeof(MessageHeader), &telem, sizeof(TelemetryPayload));
+        memcpy(packet + sizeof(MessageHeader), &telem, sizeof(TelemetryPayload));
 
-        // Bắn gói UDP tới Client kết nối và phát broadcast nội bộ
-        pthread_mutex_lock(&server->client_lock);
+        // Phát UDP tới client kết nối và localhost:8081
         if (server->has_client) {
-            sendto(server->udp_fd, udp_packet, sizeof(udp_packet), 0,
-                   (struct sockaddr *)&server->client_udp_addr, sizeof(server->client_udp_addr));
+            sendto(server->udp_fd, packet, sizeof(packet), 0,
+                   (struct sockaddr *)&server->client_addr, sizeof(server->client_addr));
         }
-        pthread_mutex_unlock(&server->client_lock);
 
-        // Luôn phát tới 127.0.0.1:8081 để phục vụ Client GUI chạy trên cùng máy
         struct sockaddr_in local_addr;
         memset(&local_addr, 0, sizeof(local_addr));
         local_addr.sin_family = AF_INET;
         local_addr.sin_port = htons(server->udp_port);
         inet_pton(AF_INET, "127.0.0.1", &local_addr.sin_addr);
-        sendto(server->udp_fd, udp_packet, sizeof(udp_packet), 0,
+        sendto(server->udp_fd, packet, sizeof(packet), 0,
                (struct sockaddr *)&local_addr, sizeof(local_addr));
 
-        packet_count++;
-        // In log định kỳ (100 gói = 5 giây một lần) để không spam console
-        if (packet_count % 100 == 1) {
-            float dx_cm = curr_lon * METERS_PER_DEG * 100.0f;
-            float dy_cm = curr_lat * METERS_PER_DEG * 100.0f;
-            printf(COLOR_CYAN "[UDP 20Hz #%05u]" COLOR_RESET 
-                   " Pos:(%+8.5f, %+8.5f) -> Radar:[X=%+6.0fcm, Y=%+6.0fcm] | Cao:%4.1fm | Spd:%3.1fm/s | Pin:%3u%% | Mode:%u\n",
-                   packet_count, curr_lat, curr_lon, dx_cm, dy_cm, curr_alt, curr_spd, curr_bat, curr_mode);
+        count++;
+        if (count % 40 == 1) { // In log định kỳ mỗi 2 giây
+            printf("[UDP 20Hz] Pos: (%+.6f, %+.6f) | Cao: %4.1fm | Spd: %3.1fm/s | Pin: %d%% | Mode: %d\n",
+                   cur_lat, cur_lon, cur_alt, cur_spd, cur_bat, cur_mode);
         }
     }
 
     return NULL;
 }
 
-// ======================================================================
-// XỬ LÝ LỆNH GỬI TỌA ĐỘ CMD_WAYPOINT (0x04)
-// ======================================================================
-static void handle_cmd_waypoint(TcpServer *server, int client_fd, const uint8_t *payload, uint32_t payload_len) {
-    if (payload_len < 2) return;
-
-    uint16_t count = 0;
-    memcpy(&count, payload, sizeof(uint16_t));
-    count = ntohs(count);
-
-    if (count > MAX_WAYPOINTS) return;
-
-    printf("\n" COLOR_CYAN "====================================================================" COLOR_RESET "\n");
-    printf(COLOR_GREEN "  🎯 [SERVER] TIẾP NHẬN LỆNH GỬI TỌA ĐỘ (CMD_WAYPOINT - 0x04)!" COLOR_RESET "\n");
-    printf(COLOR_CYAN "====================================================================" COLOR_RESET "\n");
-    printf(" * Tổng số điểm tọa độ: " COLOR_YELLOW "%u điểm" COLOR_RESET " (Gói tin: %u bytes)\n", count, payload_len + 8);
-    printf("--------------------------------------------------------------------\n");
-
-    const WaypointItem *items = (const WaypointItem *)(payload + 2);
-
-    pthread_mutex_lock(&server->uav.lock);
-    server->uav.waypoint_count = count;
-    server->uav.current_wp_index = 0;
-    server->uav.flight_mode = FLIGHT_MODE_MISSION;
-
-    for (uint16_t i = 0; i < count; i++) {
-        float lat = ntohf(items[i].latitude);
-        float lon = ntohf(items[i].longitude);
-        float alt = ntohf(items[i].altitude);
-        float speed = ntohf(items[i].speed);
-
-        server->uav.active_waypoints[i].latitude = lat;
-        server->uav.active_waypoints[i].longitude = lon;
-        server->uav.active_waypoints[i].altitude = alt;
-        server->uav.active_waypoints[i].speed = speed;
-
-        float dx_cm = lon * METERS_PER_DEG * 100.0f;
-        float dy_cm = lat * METERS_PER_DEG * 100.0f;
-
-        printf("  [" COLOR_YELLOW "Điểm %02u" COLOR_RESET "] Lat: " COLOR_GREEN "%+10.6f" COLOR_RESET 
-               " | Lon: " COLOR_GREEN "%+10.6f" COLOR_RESET 
-               " | Cao: " COLOR_CYAN "%5.1fm" COLOR_RESET 
-               " | Tốc độ: %4.1fm/s\n",
-               i + 1, lat, lon, alt, speed);
-        printf("           -> Tọa độ Radar: X = " COLOR_MAGENTA "%+7.1f cm" COLOR_RESET 
-               ", Y = " COLOR_MAGENTA "%+7.1f cm" COLOR_RESET "\n", dx_cm, dy_cm);
-    }
-
-    if (count > 0 && server->uav.alt < 1.0f) {
-        server->uav.target_alt = fmaxf(1.0f, server->uav.active_waypoints[0].altitude);
-        printf(COLOR_YELLOW "  -> UAV tự động cất cánh nâng độ cao lên %.1fm để bắt đầu bay!\n" COLOR_RESET, server->uav.target_alt);
-    }
-
-    pthread_mutex_unlock(&server->uav.lock);
-    printf(COLOR_CYAN "====================================================================\n" COLOR_RESET);
-
-    // Gửi phản hồi PONG xác nhận
-    send_message(client_fd, OP_PONG, 0, NULL, 0);
-}
-
-// Xử lý lệnh can thiệp tức thời CMD_ACTION (0x05)
-static void handle_cmd_action(TcpServer *server, uint8_t action_type) {
-    pthread_mutex_lock(&server->uav.lock);
-    if (action_type == ACTION_TAKEOFF) {
-        server->uav.flight_mode = FLIGHT_MODE_MISSION;
-        server->uav.target_alt = fmaxf(1.5f, server->uav.alt);
-        printf(COLOR_GREEN "[SERVER] Lệnh TAKEOFF -> Cất cánh lên độ cao %.1fm!\n" COLOR_RESET, server->uav.target_alt);
-    } else if (action_type == ACTION_LAND) {
-        server->uav.waypoint_count = 0;
-        server->uav.current_wp_index = 0;
-        server->uav.target_alt = 0.0f;
-        printf(COLOR_YELLOW "[SERVER] Lệnh LAND -> Đang hạ cánh khẩn cấp tại chỗ!\n" COLOR_RESET);
-    } else if (action_type == ACTION_RTL) {
-        server->uav.flight_mode = FLIGHT_MODE_AUTO_RTL;
-        server->uav.waypoint_count = 1;
-        server->uav.current_wp_index = 0;
-        server->uav.active_waypoints[0].latitude = 0.0f;
-        server->uav.active_waypoints[0].longitude = 0.0f;
-        server->uav.active_waypoints[0].altitude = fmaxf(1.5f, server->uav.alt);
-        server->uav.active_waypoints[0].speed = 1.0f;
-        printf(COLOR_MAGENTA "[SERVER] Lệnh RTL -> Kích hoạt Auto RTL bay về trạm gốc HOME (0,0)!\n" COLOR_RESET);
-    }
-    pthread_mutex_unlock(&server->uav.lock);
-}
-
-// Hỗ trợ Web Client qua HTTP (khi truy cập bằng trình duyệt)
-static bool try_handle_http(TcpServer *server, int client_fd, const char *req, size_t len) {
-    if (len < 4) return false;
-    if (strncmp(req, "GET ", 4) != 0 && strncmp(req, "POST", 4) != 0) return false;
-
-    // API lấy Telemetry thời gian thực cho Web Client
-    if (strstr(req, "GET /api/telemetry")) {
-        pthread_mutex_lock(&server->uav.lock);
-        char json[512];
-        float dx_cm = server->uav.lon * METERS_PER_DEG * 100.0f;
-        float dy_cm = server->uav.lat * METERS_PER_DEG * 100.0f;
-        snprintf(json, sizeof(json),
-            "{\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.2f,\"speed\":%.2f,\"yaw\":%.1f,\"battery\":%.0f,\"mode\":%u,\"dx_cm\":%.1f,\"dy_cm\":%.1f}",
-            server->uav.lat, server->uav.lon, server->uav.alt, server->uav.speed, server->uav.yaw,
-            server->uav.battery, server->uav.flight_mode, dx_cm, dy_cm);
-        pthread_mutex_unlock(&server->uav.lock);
-
-        char resp[1024];
-        snprintf(resp, sizeof(resp),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\n\r\n%s",
-            strlen(json), json);
-        send(client_fd, resp, strlen(resp), 0);
-        return true;
-    }
-
-    // API nhận Tọa độ từ Web Client
-    if (strstr(req, "POST /api/waypoint") || strstr(req, "POST /coordinate")) {
-        char *body = strstr(req, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            float lat = 0.0f, lon = 0.0f, alt = 15.0f, spd = 1.2f;
-            char *p_lat = strstr(body, "\"lat\"");
-            char *p_lon = strstr(body, "\"lon\"");
-            char *p_alt = strstr(body, "\"alt\"");
-            char *p_spd = strstr(body, "\"speed\"");
-
-            if (p_lat) sscanf(p_lat, "\"lat\"%*[^0-9+-]%f", &lat);
-            if (p_lon) sscanf(p_lon, "\"lon\"%*[^0-9+-]%f", &lon);
-            if (p_alt) sscanf(p_alt, "\"alt\"%*[^0-9+-]%f", &alt);
-            if (p_spd) sscanf(p_spd, "\"speed\"%*[^0-9+-]%f", &spd);
-
-            // Nạp waypoint vào UAV
-            pthread_mutex_lock(&server->uav.lock);
-            server->uav.waypoint_count = 1;
-            server->uav.current_wp_index = 0;
-            server->uav.flight_mode = FLIGHT_MODE_MISSION;
-            server->uav.active_waypoints[0].latitude = lat;
-            server->uav.active_waypoints[0].longitude = lon;
-            server->uav.active_waypoints[0].altitude = alt;
-            server->uav.active_waypoints[0].speed = spd;
-            if (server->uav.alt < 1.0f) server->uav.target_alt = alt;
-            pthread_mutex_unlock(&server->uav.lock);
-
-            printf("\n" COLOR_GREEN "  🌐 [SERVER] NHẬN TỌA ĐỘ TỪ WEB CLIENT (HTTP/JSON): Lat=%.6f, Lon=%.6f, Alt=%.1fm\n" COLOR_RESET, lat, lon, alt);
-
-            const char *resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 27\r\n\r\n{\"status\":\"ok\",\"code\":0}";
-            send(client_fd, resp, strlen(resp), 0);
-            return true;
-        }
-    }
-
-    // Trang Web Client giao diện trực quan
-    if (strstr(req, "GET /")) {
-        FILE *f = fopen("web/web_client.html", "r");
-        if (!f) f = fopen("uav-survey-net/server/web/web_client.html", "r");
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            long fsize = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            char *html = (char *)malloc(fsize + 1);
-            if (html && fread(html, 1, fsize, f) == (size_t)fsize) {
-                html[fsize] = '\0';
-                char hdr[256];
-                snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %ld\r\n\r\n", fsize);
-                send(client_fd, hdr, strlen(hdr), 0);
-                send(client_fd, html, fsize, 0);
-                free(html);
-                fclose(f);
-                return true;
-            }
-            if (html) free(html);
-            fclose(f);
-        }
-    }
-
-    return false;
-}
-
-// Xử lý Client kết nối TCP
+// Luồng xử lý từng Client kết nối TCP
 typedef struct {
     TcpServer *server;
     int client_fd;
     struct sockaddr_in client_addr;
-} ClientArgs;
+} ClientTask;
 
-static void *client_worker_thread(void *arg) {
-    ClientArgs *args = (ClientArgs *)arg;
-    TcpServer *server = args->server;
-    int client_fd = args->client_fd;
-    char client_ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &args->client_addr.sin_addr, client_ip, sizeof(client_ip));
-    int client_port = ntohs(args->client_addr.sin_port);
+static void *client_thread(void *arg) {
+    ClientTask *task = (ClientTask *)arg;
+    TcpServer *server = task->server;
+    int client_fd = task->client_fd;
 
-    printf(COLOR_GREEN "[SERVER] Chấp nhận kết nối TCP từ %s:%d\n" COLOR_RESET, client_ip, client_port);
+    char ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &task->client_addr.sin_addr, ip, sizeof(ip));
+    int port = ntohs(task->client_addr.sin_port);
+    printf("\n[TCP] Client đã kết nối từ %s:%d\n", ip, port);
 
-    // Ghi nhận địa chỉ UDP của Client để phát Telemetry
-    pthread_mutex_lock(&server->client_lock);
-    server->client_udp_addr = args->client_addr;
-    server->client_udp_addr.sin_port = htons(server->udp_port); // Cổng 8081
+    // Lưu thông tin địa chỉ UDP của client
+    pthread_mutex_lock(&server->lock);
+    server->client_addr = task->client_addr;
+    server->client_addr.sin_port = htons(server->udp_port);
     server->has_client = true;
-    pthread_mutex_unlock(&server->client_lock);
+    pthread_mutex_unlock(&server->lock);
 
-    free(args);
+    free(task);
 
-    uint8_t payload_buffer[BUFFER_SIZE];
+    uint8_t payload[1024];
 
     while (server->running) {
         MessageHeader hdr;
-        int ret = recv(client_fd, &hdr, sizeof(MessageHeader), MSG_PEEK);
-        if (ret <= 0) break;
-
-        if (ret >= 4 && (memcmp(&hdr, "GET ", 4) == 0 || memcmp(&hdr, "POST", 4) == 0)) {
-            char http_buf[BUFFER_SIZE];
-            ssize_t hlen = recv(client_fd, http_buf, sizeof(http_buf) - 1, 0);
-            if (hlen > 0) {
-                http_buf[hlen] = '\0';
-                try_handle_http(server, client_fd, http_buf, hlen);
-            }
-            break;
-        }
-
         if (recv_exact(client_fd, &hdr, sizeof(MessageHeader)) != 0) break;
 
         uint16_t magic = ntohs(hdr.magic);
         uint8_t msg_type = hdr.msg_type;
-        uint32_t payload_len = ntohl(hdr.payload_len);
+        uint32_t plen = ntohl(hdr.payload_len);
 
         if (magic != SYNC_MAGIC) {
-            printf(COLOR_RED "[SERVER] Gói tin sai Magic (0x%04X != 0x%04X)!\n" COLOR_RESET, magic, SYNC_MAGIC);
+            printf("[TCP] Gói tin sai Magic (0x%04X != 0x%04X)!\n", magic, SYNC_MAGIC);
             break;
         }
 
-        if (payload_len > 0) {
-            if (payload_len > sizeof(payload_buffer)) break;
-            if (recv_exact(client_fd, payload_buffer, payload_len) != 0) break;
+        if (plen > 0) {
+            if (plen > sizeof(payload)) break;
+            if (recv_exact(client_fd, payload, plen) != 0) break;
         }
 
+        // 1. Xác thực AUTH_REQ (0x01)
         if (msg_type == OP_AUTH_REQ) {
-            AuthReqPayload *req = (AuthReqPayload *)payload_buffer;
-            char dev_id[17] = {0};
-            strncpy(dev_id, req->device_id, 16);
-            printf(COLOR_CYAN "[SERVER] Xác thực AUTH_REQ cho thiết bị '%s' -> Thành công!\n" COLOR_RESET, dev_id);
+            AuthReqPayload *req = (AuthReqPayload *)payload;
+            char dev[17] = {0};
+            strncpy(dev, req->device_id, 16);
+            printf("[TCP] Xác thực thành công cho thiết bị: '%s'\n", dev);
 
-            AuthResPayload res = { .status_code = 0 };
-            strncpy(res.session_token, "TOK_UAV_SURVEY_2026_OK", 32);
+            AuthResPayload res;
+            memset(&res, 0, sizeof(res));
+            res.status_code = 0;
+            strncpy(res.session_token, "TOK_UAV_OK", sizeof(res.session_token));
             send_message(client_fd, OP_AUTH_RES, 0, &res, sizeof(res));
         }
+        // 2. Lệnh nạp danh sách tọa độ CMD_WAYPOINT (0x04)
         else if (msg_type == OP_CMD_WAYPOINT) {
-            handle_cmd_waypoint(server, client_fd, payload_buffer, payload_len);
-        }
-        else if (msg_type == OP_CMD_ACTION) {
-            if (payload_len >= sizeof(CmdActionPayload)) {
-                CmdActionPayload *act = (CmdActionPayload *)payload_buffer;
-                handle_cmd_action(server, act->action_type);
+            if (plen >= 2) {
+                uint16_t count = ntohs(*(uint16_t *)payload);
+                printf("[TCP] Nhận lệnh CMD_WAYPOINT gồm %u điểm:\n", count);
+                WaypointItem *wps = (WaypointItem *)(payload + 2);
+                for (uint16_t i = 0; i < count && i < MAX_WAYPOINTS; i++) {
+                    float lat = ntohf(wps[i].latitude);
+                    float lon = ntohf(wps[i].longitude);
+                    float alt = ntohf(wps[i].altitude);
+                    float spd = ntohf(wps[i].speed);
+                    printf("  + Điểm %u: Lat=%.6f, Lon=%.6f, Cao=%.1fm, Tốc độ=%.1fm/s\n",
+                           i + 1, lat, lon, alt, spd);
+
+                    if (i == 0) { // Lấy điểm đầu tiên làm mục tiêu bay
+                        pthread_mutex_lock(&server->lock);
+                        server->drone.target_lat = lat;
+                        server->drone.target_lon = lon;
+                        server->drone.target_alt = (alt < 1.0f) ? 15.0f : alt;
+                        server->drone.has_target = true;
+                        server->drone.flight_mode = FLIGHT_MODE_MISSION;
+                        pthread_mutex_unlock(&server->lock);
+                    }
+                }
+                send_message(client_fd, OP_PONG, 0, NULL, 0);
             }
         }
+        // 3. Lệnh can thiệp tức thời CMD_ACTION (0x05)
+        else if (msg_type == OP_CMD_ACTION) {
+            if (plen >= sizeof(CmdActionPayload)) {
+                CmdActionPayload *act = (CmdActionPayload *)payload;
+                pthread_mutex_lock(&server->lock);
+                if (act->action_type == ACTION_TAKEOFF) {
+                    server->drone.target_alt = 15.0f;
+                    server->drone.flight_mode = FLIGHT_MODE_MISSION;
+                    printf("[TCP] Lệnh TAKEOFF -> Cất cánh lên 15m!\n");
+                } else if (act->action_type == ACTION_LAND) {
+                    server->drone.target_alt = 0.0f;
+                    server->drone.has_target = false;
+                    printf("[TCP] Lệnh LAND -> Đang hạ cánh!\n");
+                } else if (act->action_type == ACTION_RTL) {
+                    server->drone.target_lat = 0.0f;
+                    server->drone.target_lon = 0.0f;
+                    server->drone.target_alt = 15.0f;
+                    server->drone.has_target = true;
+                    server->drone.flight_mode = FLIGHT_MODE_AUTO_RTL;
+                    printf("[TCP] Lệnh RTL -> Quay về trạm gốc (0, 0)!\n");
+                }
+                pthread_mutex_unlock(&server->lock);
+            }
+        }
+        // 4. Nhịp tim PING (0x0A)
         else if (msg_type == OP_PING) {
             send_message(client_fd, OP_PONG, 0, NULL, 0);
         }
     }
 
-    printf(COLOR_YELLOW "[SERVER] Client %s:%d đã ngắt kết nối TCP.\n" COLOR_RESET, client_ip, client_port);
+    printf("[TCP] Đã ngắt kết nối với %s:%d\n", ip, port);
     close(client_fd);
     return NULL;
 }
 
-// Khởi tạo máy chủ TCP & kênh phát UDP Telemetry
+// Khởi tạo máy chủ
 bool tcp_server_init(TcpServer *server, int tcp_port, int udp_port) {
     if (!server) return false;
     memset(server, 0, sizeof(TcpServer));
@@ -488,17 +307,16 @@ bool tcp_server_init(TcpServer *server, int tcp_port, int udp_port) {
     server->tcp_port = (tcp_port > 0) ? tcp_port : DEFAULT_TCP_PORT;
     server->udp_port = (udp_port > 0) ? udp_port : DEFAULT_UDP_PORT;
 
-    pthread_mutex_init(&server->client_lock, NULL);
-    pthread_mutex_init(&server->uav.lock, NULL);
+    pthread_mutex_init(&server->lock, NULL);
 
-    // Khởi tạo trạng thái ban đầu của UAV
-    server->uav.lat = 0.0f;
-    server->uav.lon = 0.0f;
-    server->uav.alt = 0.0f;
-    server->uav.battery = 100.0f;
-    server->uav.flight_mode = FLIGHT_MODE_IDLE;
+    // Trạng thái ban đầu của drone
+    server->drone.lat = 0.0f;
+    server->drone.lon = 0.0f;
+    server->drone.alt = 0.0f;
+    server->drone.battery = 100;
+    server->drone.flight_mode = FLIGHT_MODE_IDLE;
 
-    // 1. Tạo socket TCP lắng nghe
+    // 1. Tạo socket TCP
     server->tcp_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server->tcp_listen_fd < 0) return false;
 
@@ -515,39 +333,35 @@ bool tcp_server_init(TcpServer *server, int tcp_port, int udp_port) {
         close(server->tcp_listen_fd);
         return false;
     }
-    if (listen(server->tcp_listen_fd, 10) < 0) {
+    if (listen(server->tcp_listen_fd, 5) < 0) {
         close(server->tcp_listen_fd);
         return false;
     }
 
-    // 2. Tạo socket UDP để phát Telemetry 20Hz
+    // 2. Tạo socket UDP
     server->udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (server->udp_fd < 0) {
         close(server->tcp_listen_fd);
         return false;
     }
-    int broadcast = 1;
-    setsockopt(server->udp_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast));
 
     server->running = true;
 
-    // Kích hoạt luồng mô phỏng bay và phát gói tin UDP Telemetry 20Hz
-    pthread_create(&server->sim_thread, NULL, uav_simulation_thread, server);
+    // 3. Khởi tạo luồng phát Telemetry 20Hz
+    pthread_create(&server->udp_thread, NULL, uav_telemetry_thread, server);
 
     return true;
 }
 
+// Chạy vòng lặp lắng nghe kết nối TCP
 void tcp_server_run(TcpServer *server) {
     if (!server || !server->running) return;
 
-    printf("\n" COLOR_CYAN "====================================================================" COLOR_RESET "\n");
-    printf(COLOR_GREEN "  🚁 UAV SURVEY NET - CENTRAL SERVER (TCP & UDP 20Hz SẴN SÀNG!)" COLOR_RESET "\n");
-    printf(COLOR_CYAN "====================================================================" COLOR_RESET "\n");
-    printf(" * Cổng TCP Lệnh (Command)   : " COLOR_YELLOW "%d" COLOR_RESET " (Nhận CMD_WAYPOINT 0x04)\n", server->tcp_port);
-    printf(" * Cổng UDP Telemetry (20Hz) : " COLOR_YELLOW "%d" COLOR_RESET " (Bắn tọa độ về Client)\n", server->udp_port);
-    printf(" * Giao thức Magic           : " COLOR_YELLOW "0x%04X" COLOR_RESET " (Big-Endian)\n", SYNC_MAGIC);
-    printf(" * Web Client hỗ trợ         : " COLOR_GREEN "http://localhost:%d" COLOR_RESET "\n", server->tcp_port);
-    printf(COLOR_CYAN "====================================================================\n" COLOR_RESET);
+    printf("==================================================\n");
+    printf("  🚁 UAV SURVEY NET - SERVER C/C++\n");
+    printf(" * Cổng TCP Lệnh:      %d\n", server->tcp_port);
+    printf(" * Cổng UDP Telemetry: %d (20Hz)\n", server->udp_port);
+    printf("==================================================\n");
 
     while (server->running) {
         struct sockaddr_in client_addr;
@@ -558,17 +372,18 @@ void tcp_server_run(TcpServer *server) {
             continue;
         }
 
-        ClientArgs *args = (ClientArgs *)malloc(sizeof(ClientArgs));
-        if (args) {
-            args->server = server;
-            args->client_fd = client_fd;
-            args->client_addr = client_addr;
+        ClientTask *task = (ClientTask *)malloc(sizeof(ClientTask));
+        if (task) {
+            task->server = server;
+            task->client_fd = client_fd;
+            task->client_addr = client_addr;
+
             pthread_t tid;
-            if (pthread_create(&tid, NULL, client_worker_thread, args) == 0) {
+            if (pthread_create(&tid, NULL, client_thread, task) == 0) {
                 pthread_detach(tid);
             } else {
                 close(client_fd);
-                free(args);
+                free(task);
             }
         } else {
             close(client_fd);
@@ -576,11 +391,12 @@ void tcp_server_run(TcpServer *server) {
     }
 }
 
+// Dừng máy chủ
 void tcp_server_stop(TcpServer *server) {
     if (!server) return;
     server->running = false;
+
     if (server->tcp_listen_fd >= 0) {
-        shutdown(server->tcp_listen_fd, SHUT_RDWR);
         close(server->tcp_listen_fd);
         server->tcp_listen_fd = -1;
     }
@@ -588,8 +404,8 @@ void tcp_server_stop(TcpServer *server) {
         close(server->udp_fd);
         server->udp_fd = -1;
     }
-    pthread_join(server->sim_thread, NULL);
-    pthread_mutex_destroy(&server->client_lock);
-    pthread_mutex_destroy(&server->uav.lock);
-    printf(COLOR_YELLOW "[SERVER] Đã dừng toàn bộ dịch vụ TCP & UDP.\n" COLOR_RESET);
+
+    pthread_join(server->udp_thread, NULL);
+    pthread_mutex_destroy(&server->lock);
+    printf("[SERVER] Đã dừng máy chủ.\n");
 }
