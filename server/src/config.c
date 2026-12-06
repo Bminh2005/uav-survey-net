@@ -55,9 +55,7 @@ int config_load(const char *path, config_t *c) {
                     .ping_ms = 2000,
                     .timeout_ms = 6000,
                     .auth_ms = 5000,
-                    .command_ms = 5000,
-                    .batt_mv = 10500,
-                    .radius_m = 500};
+                    .command_ms = 5000};
     strcpy(c->accounts, "config/accounts.txt");
     strcpy(c->log, "telemetry_log.csv");
     FILE *f = fopen(path, "r");
@@ -101,10 +99,6 @@ int config_load(const char *path, config_t *c) {
             c->auth_ms = (int)n;
         else if (!strcmp(key, "command_ms"))
             c->command_ms = (int)n;
-        else if (!strcmp(key, "batt_mv"))
-            c->batt_mv = (int)n;
-        else if (!strcmp(key, "radius_m"))
-            c->radius_m = (double)n;
         else {
             fclose(f);
             return -1;
@@ -112,8 +106,6 @@ int config_load(const char *path, config_t *c) {
     }
     int bad = ferror(f);
     fclose(f);
-    return bad || c->tcp_port > 65535 || c->udp_port > 65535 || c->timeout_ms <= c->ping_ms ||
-                   c->batt_mv > 65535
-               ? -1
-               : 0;
+    return bad || c->tcp_port > 65535 || c->udp_port > 65535 || c->timeout_ms <= c->ping_ms ? -1
+                                                                                            : 0;
 }

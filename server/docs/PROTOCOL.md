@@ -95,8 +95,8 @@ Gói sai, trùng hoặc cũ bị bỏ; seq uint32 xử lý cả wrap-around, đ�
 
 ## Chuyển lệnh, lịch sử và back-pressure
 
-- Server cấp seq riêng khi forward tới UAV, lưu ánh xạ về connection generation
-  và seq gốc của User. Hai User gửi cùng seq không nhận nhầm ACK.
+- Server cấp seq riêng khi forward tới UAV, lưu ánh xạ về client và seq gốc của User.
+  Khi client ngắt, mọi pending của client đó mất owner trước khi slot được dùng lại. Hai User gửi cùng seq không nhận nhầm ACK.
   ACK từ UAV phải có header.seq=cmd_seq và đúng cmd_type. ACK trả User phục hồi seq gốc.
 - Khi UAV offline, gửi ERROR(11). Khi chờ ACK quá command_ms, trả CMD_ACK(12).
   Server không tự gửi lại lệnh có thể gây tác dụng phụ.
@@ -114,9 +114,9 @@ Gói sai, trùng hoặc cũ bị bỏ; seq uint32 xử lý cả wrap-around, đ�
   Lỗi ghi được báo stderr và khiến exit status khác 0 lúc dừng.
 - EVENT: 1=UAV_OFFLINE, 2=UAV_ONLINE, 3=LOW_BATTERY, 4=RTL,
   5=TELEMETRY_STALE. Chỉ gửi cho User đã xác thực.
-- Pin thấp/geofence khi armed: server yêu cầu RTL nếu kênh UAV còn sống.
-  Home server là vị trí GPS đầu tiên khi armed. Watchdog và RTL ba pha vẫn phải
-  nằm ở UAV vì mất mạng thì server không thể ra lệnh. Simulator minh họa cơ chế này.
+- Server chỉ chuyển lệnh RTL do User gửi. UAV tự thực hiện watchdog, RTL ba pha,
+  ngưỡng pin/geofence và gửi flags về server. LOW_BATTERY/RTL event dựa trên cờ
+  UAV, không có thuật toán bay hoặc tự sinh lệnh bay trong server.
 - Mất TCP UAV: server đánh dấu offline, không nhận thêm UDP của session đó;
   simulator tiếp tục RTL cục bộ. Log simulator là bằng chứng RTL sau khi offline.
 
@@ -127,7 +127,7 @@ sai payload/opcode trả ERROR và tiếp tục phục vụ client khác.
 
 ## Cấu hình và phạm vi tương thích
 
-`config/server.conf` được đọc lúc khởi động. SIGHUP reload timer và ngưỡng an toàn;
+`config/server.conf` được đọc lúc khởi động. SIGHUP reload timer;
 port, tài khoản, đường dẫn log yêu cầu restart và được log rõ nếu thay đổi lúc reload.
 Đường dẫn trong config tương đối với working directory. Tài khoản demo chỉ để test.
 
@@ -137,5 +137,7 @@ Không chạy server Python cũ cùng cổng khi dùng server C mới.
 Các công cụ v1 ở `tools/`, kiểm thử ở `tests/`.
 
 Web HTML hiện tại được nối qua thành phần server `web_gateway.py`: HTTP API
-tương thích và WebSocket JSON được chuyển sang kết nối ROLE_USER v1.
+tương thích được chuyển sang kết nối ROLE_USER v1; bản gọn không mở WebSocket.
 Xem [WEB_API.md](WEB_API.md). Phần này không thay đổi giao thức UAV hay firmware.
+
+SHA-256 và random dùng thư viện OpenSSL (`libssl-dev`, link `-lcrypto`).

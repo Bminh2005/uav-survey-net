@@ -1,4 +1,4 @@
-"""Exercise server-side HTTP/WS against the real C core and a fake protocol peer.
+"""Exercise server-side HTTP against the real C core and a fake protocol peer.
 
 Only server code is under test; no ESP32 firmware or web source is modified.
 """
@@ -11,7 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from aiohttp import ClientSession, CookieJar, web
+from aiohttp import ClientSession, web
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -85,7 +85,7 @@ async def main():
                 await site.start()
                 port = site._server.sockets[0].getsockname()[1]
                 base = f'http://127.0.0.1:{port}'
-                async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as client:
+                async with ClientSession() as client:
                     async with client.get(base) as response:
                         assert response.status == 401 and 'WWW-Authenticate' in response.headers
                     async with client.get(base, headers={'Authorization': 'Basic '+base64.b64encode(b'operator:wrong').decode()}) as response:
@@ -93,8 +93,8 @@ async def main():
                     async with client.get(base, headers=AUTH) as response:
                         assert response.status == 200
                         assert hashlib.sha256(await response.read()).digest() == page_hash
-                        cookie = response.headers.get('Set-Cookie', '')
-                        assert 'HttpOnly' in cookie and 'SameSite=Strict' in cookie
+                        assert 'Set-Cookie' not in response.headers
+                    client.headers.update(AUTH)
                     async with client.get(base+'/api/telemetry') as response:
                         assert response.status == 503, await response.text()
                     # No telemetry fabricated by the gateway; inject exactly one real sample.
@@ -127,15 +127,11 @@ async def main():
                     assert len(received_commands) == before
                     async with client.post(base+'/api/command', json={'command':'arm'}, headers={'Origin':'http://other.invalid'}) as response:
                         assert response.status == 403
-                    async with client.get(base+'/api/history') as response:
-                        assert response.status == 200
-                        samples = (await response.json())['samples']
-                        assert len(samples) == 1 and samples[0]['timestamp_ms'] == 1234
-                    # Two simultaneous browser sessions; no shared ACK futures.
-                    async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as second:
+                    # Same account in two browsers shares TCP, but each request gets its own ACK future.
+                    async with ClientSession(headers=AUTH) as second:
                         async with second.get(base, headers=AUTH) as response:
                             assert response.status == 200
-                        assert len(app[STATE].sessions) == 2
+                        assert len(app[STATE].sessions) == 1
                         first_reply, second_reply = await asyncio.gather(
                             client.post(base+'/api/command', json={'command':'takeoff'}),
                             second.post(base+'/api/command', json={'command':'arm'}),
@@ -144,25 +140,12 @@ async def main():
                             assert first_reply.status == second_reply.status == 200
                             assert (await first_reply.json())['command_type'] == TAKEOFF
                             assert (await second_reply.json())['command_type'] == ARM
-                    async with client.ws_connect(base+'/ws', origin=base) as ws:
-                        message = await ws.receive_json(timeout=2)
-                        assert message['type'] == 'connected'
-                        await ws.send_json({'id':'takeoff-1','command':'takeoff'})
-                        for _ in range(10):
-                            message = await ws.receive_json(timeout=2)
-                            if message['type'] == 'ack': break
-                        assert message['id'] == 'takeoff-1' and message['status'] == 0
-                        udp.sendto(frame(TELEMETRY,2,token+telemetry(timestamp=2222,alt=1600)),('127.0.0.1',udp_port))
-                        for _ in range(10):
-                            message = await ws.receive_json(timeout=2)
-                            if message['type']=='telemetry' and message['data']['timestamp_ms']==2222: break
-                        assert message['data']['alt']==16
-                        await ws.send_str('invalid json')
-                        message=await ws.receive_json(timeout=2)
-                        assert message['type']=='error'
+                    for path in ('/ws', '/api/history', '/api/status'):
+                        async with client.get(base+path) as response:
+                            assert response.status == 404
                     # PONG survives across multiple heartbeat periods.
                     await asyncio.sleep(.8)
-                    async with client.get(base+'/api/status') as response:
+                    async with client.get(base+'/api/telemetry') as response:
                         assert response.status == 200
                     peer_writer.close(); await peer_writer.wait_closed()
                     await asyncio.sleep(.05)
@@ -175,7 +158,7 @@ async def main():
                     await asyncio.sleep(.05)
                     async with client.get(base+'/api/telemetry') as response:
                         assert response.status in (401,503)
-                print('PASS: unchanged web HTML, login, per-browser sessions, HTTP telemetry, command/ACK/rejection, validation, history, WebSocket push/ACK, heartbeat, UAV/core offline')
+                print('PASS: unchanged web HTML, login, per-account TCP reuse and concurrent ACK routing, HTTP telemetry, command/ACK/rejection, validation, heartbeat, UAV/core offline')
             finally:
                 udp.close()
                 if peer_writer: peer_writer.close()

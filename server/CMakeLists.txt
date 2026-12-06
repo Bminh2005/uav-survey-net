@@ -7,6 +7,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -O2 -pthread")
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 include_directories(include)
 
@@ -18,6 +19,6 @@ add_executable(uav_server ${SOURCES})
 
 target_link_libraries(uav_server
     Threads::Threads
-    m
+    OpenSSL::Crypto
 )
 

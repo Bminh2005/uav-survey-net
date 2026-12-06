@@ -5,8 +5,6 @@
 #include "storage.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <math.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,9 +22,8 @@
 
 typedef struct {
     int fd, dead, role, failures, subscribed, rate;
-    unsigned generation;
     uint8_t nonce[16], token[16], *in, *out;
-    size_t inlen, outlen, outpos;
+    size_t inlen, outlen;
     uint64_t accepted, last_pong, next_ping, last_push;
     uint32_t ping_seq, acked_ping;
     struct in_addr ip;
@@ -34,18 +31,15 @@ typedef struct {
 } client_t;
 typedef struct {
     int used, owner;
-    unsigned generation;
     uint32_t wire_seq, user_seq;
     uint8_t type;
     uint64_t expires;
 } pending_t;
 typedef struct {
     int ep, listen_fd, udp_fd, uav;
-    unsigned generation;
     uint32_t next_seq, last_udp;
-    int have_seq, have_sample, have_home, low, rtl_requested;
+    int have_seq, have_sample;
     uint8_t last_flags;
-    int32_t home_lat, home_lon;
     uint64_t last_telem;
     unsigned long lost, bad_udp;
     config_t cfg;
@@ -72,7 +66,7 @@ static uint64_t wall_ms(void) {
 static int interest(server_t *s, client_t *c) {
     struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP};
     ev.data.fd = c->fd;
-    if (c->outlen > c->outpos)
+    if (c->outlen > 0)
         ev.events |= EPOLLOUT;
     if (epoll_ctl(s->ep, EPOLL_CTL_MOD, c->fd, &ev) < 0) {
         c->dead = 1;
@@ -85,7 +79,7 @@ static int enqueue(server_t *s, client_t *c, uint8_t type, uint32_t seq, const u
                    uint32_t len) {
     if (c->dead)
         return -1;
-    size_t pending = c->outlen - c->outpos, need = HEADER_SIZE + len;
+    size_t pending = c->outlen, need = HEADER_SIZE + len;
     if (need > OUT_MAX - pending) {
         if (type == TELEMETRY_PUSH) {
             c->subscribed = 0;
@@ -95,10 +89,6 @@ static int enqueue(server_t *s, client_t *c, uint8_t type, uint32_t seq, const u
         c->dead = 1;
         return -1;
     }
-    if (c->outpos)
-        memmove(c->out, c->out + c->outpos, pending);
-    c->outpos = 0;
-    c->outlen = pending;
     uint8_t *next = realloc(c->out, pending + need);
     if (!next) {
         c->dead = 1;
@@ -138,7 +128,7 @@ static void event_users(server_t *s, uint16_t code, const char *msg) {
 static void ack_user(server_t *s, pending_t *r, const uint8_t *ack, int status) {
     if (r->owner >= 0) {
         client_t *c = &s->clients[r->owner];
-        if (c->fd >= 0 && c->generation == r->generation) {
+        if (c->fd >= 0) {
             uint8_t p[7];
             if (ack)
                 memcpy(p, ack, 7);
@@ -166,8 +156,6 @@ static void disconnect_client(server_t *s, int idx) {
     if (idx == s->uav) {
         s->uav = -1;
         s->have_seq = 0;
-        s->have_home = 0;
-        s->rtl_requested = 0;
         event_users(s, 1, "UAV_OFFLINE");
         for (int i = 0; i < PENDING_MAX; i++)
             if (s->pending[i].used)
@@ -237,8 +225,6 @@ static int forward_command(server_t *s, int owner, uint8_t type, uint32_t seq, c
                      .user_seq = seq,
                      .type = type,
                      .expires = now_ms() + (uint64_t)s->cfg.command_ms};
-    if (owner >= 0)
-        r->generation = s->clients[owner].generation;
     if (enqueue(s, &s->clients[s->uav], type, wire, p, n)) {
         r->used = 0;
         return ERR_UAV_OFFLINE;
@@ -262,7 +248,10 @@ static void authenticate(server_t *s, client_t *c, uint32_t seq, const uint8_t *
     memcpy(material, c->nonce, 16);
     if (account)
         memcpy(material + 16, account->hash, 32);
-    sha256(material, 48, expected);
+    if (sha256(material, sizeof(material), expected)) {
+        c->dead = 1;
+        return;
+    }
     unsigned diff = 0;
     for (int i = 0; i < 32; i++)
         diff |= expected[i] ^ p[2 + p[1] + i];
@@ -288,9 +277,7 @@ static void authenticate(server_t *s, client_t *c, uint32_t seq, const uint8_t *
         s->uav = (int)(c - s->clients);
         s->have_seq = 0;
         s->have_sample = 0;
-        s->have_home = 0;
-        s->low = 0;
-        s->rtl_requested = 0;
+        s->last_flags = 0;
         event_users(s, 2, "UAV_ONLINE");
     }
     fprintf(stderr, "[auth] role=%d id=%s\n", c->role, c->id);
@@ -449,9 +436,9 @@ static void read_client(server_t *s, client_t *c) {
 }
 /** @brief Advance partial writes only on EPOLLOUT; retain unsent bytes. */
 static void write_client(server_t *s, client_t *c) {
-    if (c->outpos == c->outlen)
+    if (!c->outlen)
         return;
-    ssize_t n = send(c->fd, c->out + c->outpos, c->outlen - c->outpos, MSG_NOSIGNAL);
+    ssize_t n = send(c->fd, c->out, c->outlen, MSG_NOSIGNAL);
     if (n < 0) {
         if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             c->dead = 1;
@@ -461,11 +448,11 @@ static void write_client(server_t *s, client_t *c) {
         c->dead = 1;
         return;
     }
-    c->outpos += (size_t)n;
-    if (c->outpos == c->outlen) {
+    c->outlen -= (size_t)n;
+    memmove(c->out, c->out + n, c->outlen);
+    if (!c->outlen) {
         free(c->out);
         c->out = NULL;
-        c->outpos = c->outlen = 0;
     }
     interest(s, c);
 }
@@ -498,7 +485,6 @@ static void accept_clients(server_t *s) {
         client_t *c = &s->clients[i];
         memset(c, 0, sizeof(*c));
         c->fd = fd;
-        c->generation = ++s->generation;
         c->accepted = now_ms();
         c->ip = addr.sin_addr;
         c->in = malloc(IN_CAP);
@@ -561,7 +547,6 @@ static void receive_udp(server_t *s) {
         s->have_seq = 1;
         s->have_sample = 1;
         s->last_telem = now_ms();
-        s->last_flags = p[33];
         sample_t sample = {.seq = seq};
         memcpy(sample.data, p, 52);
         if (s->ring_count == RING_CAP) {
@@ -580,34 +565,12 @@ static void receive_udp(server_t *s) {
                 c->last_push = s->last_telem;
             }
         }
-        int low = get_u16(p + 30) < s->cfg.batt_mv;
-        if (low && !s->low)
+        /* Report flags supplied by the UAV; the server does not fly the drone. */
+        if ((p[33] & 8) && !(s->last_flags & 8))
             event_users(s, 3, "LOW_BATTERY");
-        s->low = low;
-        if (p[33] & 4) {
-            if (!s->rtl_requested)
-                event_users(s, 4, "RTL_ACTIVE");
-            s->rtl_requested = 1;
-        }
-        if (!(p[33] & 1)) {
-            s->have_home = 0;
-            s->rtl_requested = 0;
-        } else if (!s->have_home && (p[33] & 2)) {
-            s->home_lat = (int32_t)get_u32(p + 8);
-            s->home_lon = (int32_t)get_u32(p + 12);
-            s->have_home = 1;
-        }
-        double lat = (double)(int32_t)get_u32(p + 8) / 1e7,
-               lon = (double)(int32_t)get_u32(p + 12) / 1e7;
-        double dx = (lat - (double)s->home_lat / 1e7) * 111320.0,
-               dy = (lon - (double)s->home_lon / 1e7) * 111320.0 * cos(lat * 0.0174532925199433);
-        if ((p[33] & 1) && !s->rtl_requested &&
-            (low || (s->have_home && hypot(dx, dy) > s->cfg.radius_m))) {
-            if (!forward_command(s, -1, CMD_RTL, 0, NULL, 0)) {
-                s->rtl_requested = 1;
-                event_users(s, 4, low ? "RTL_LOW_BATTERY" : "RTL_GEOFENCE");
-            }
-        }
+        if ((p[33] & 4) && !(s->last_flags & 4))
+            event_users(s, 4, "RTL_ACTIVE");
+        s->last_flags = p[33];
     }
 }
 /** @brief Apply monotonic deadlines and return milliseconds to the next timer. */
@@ -719,14 +682,12 @@ int server_run(const char *path) {
             else {
                 if (cfg.tcp_port != s->cfg.tcp_port || cfg.udp_port != s->cfg.udp_port ||
                     strcmp(cfg.log, s->cfg.log) || strcmp(cfg.accounts, s->cfg.accounts))
-                    fprintf(stderr, "[reload] ports/log/accounts require restart; timer/safety "
+                    fprintf(stderr, "[reload] ports/log/accounts require restart; timer "
                                     "settings reloaded\n");
                 s->cfg.ping_ms = cfg.ping_ms;
                 s->cfg.timeout_ms = cfg.timeout_ms;
                 s->cfg.auth_ms = cfg.auth_ms;
                 s->cfg.command_ms = cfg.command_ms;
-                s->cfg.batt_mv = cfg.batt_mv;
-                s->cfg.radius_m = cfg.radius_m;
             }
         }
         uint64_t delay = timers(s);

@@ -9,8 +9,7 @@ typedef struct {
     uint8_t salt[16], hash[32];
 } account_t;
 typedef struct {
-    int tcp_port, udp_port, ping_ms, timeout_ms, auth_ms, command_ms, batt_mv;
-    double radius_m;
+    int tcp_port, udp_port, ping_ms, timeout_ms, auth_ms, command_ms;
     char accounts[512], log[512];
 } config_t;
 int config_load(const char *path, config_t *c);

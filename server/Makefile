@@ -1,7 +1,7 @@
 CC = gcc
 PYTHON ?= python3
 CFLAGS ?= -std=c11 -Wall -Wextra -O2 -pthread -Iinclude
-LDLIBS = -pthread -lm
+LDLIBS = -pthread -lcrypto
 SOURCES = $(wildcard src/*.c)
 HEADERS = $(wildcard include/*.h)
 TARGET = bin/uav_server

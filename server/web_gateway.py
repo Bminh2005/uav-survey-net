@@ -1,8 +1,8 @@
-"""Server-side HTTP/WebSocket adapter; the C core remains the command router.
+"""Server-side HTTP adapter; the C core remains the command router.
 
 Run from server/: python3 web_gateway.py --config config/server.conf
-The existing web/web_client.html is served unchanged. Each authenticated browser
-session owns one ROLE_USER connection to the core; UAV TCP/UDP is unaffected.
+The existing web/web_client.html is served unchanged. Each authenticated User
+account owns one ROLE_USER connection to the core; UAV TCP/UDP is unaffected.
 """
 import argparse
 import asyncio
@@ -10,24 +10,21 @@ import base64
 import contextlib
 import hashlib
 import hmac
-import json
 import math
 from pathlib import Path
-import secrets
 import struct
 import sys
 import time
-from aiohttp import WSMsgType, web
+from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'tools'))
 from protocol_v1 import (
     HEADER, frame, AUTH_CHALLENGE, AUTH_REQ, AUTH_RES, TAKEOFF, LAND, RTL,
-    GOTO, ARM, WAYPOINT, SET_MODE, ACK, PUSH, SUBSCRIBE, PING, PONG,
-    GET_STATUS, STATUS, GET_HISTORY, HISTORY, EVENT, ERROR,
+    GOTO, ARM, WAYPOINT, ACK, PUSH, SUBSCRIBE, PING, PONG,
+    GET_STATUS, STATUS, EVENT, ERROR,
 )
 
 ROOT = Path(__file__).resolve().parent
-COOKIE = 'uav_web_session'
 
 
 class GatewayError(Exception):
@@ -115,11 +112,6 @@ def encode_command(data, legacy=False):
     simple = {'takeoff': TAKEOFF, 'land': LAND, 'rtl': RTL, 'arm': ARM}
     if isinstance(command, str) and command in simple:
         return simple[command], b'', ignored
-    if command == 'mode':
-        mode = number(data, 'mode', 0, 2)
-        if int(mode) != mode:
-            raise GatewayError('mode must be an integer', 400)
-        return SET_MODE, bytes([int(mode)]), ignored
     if command in ('goto', 'waypoint'):
         lat = round(number(data, 'lat', -90, 90) * 1e7)
         lon = round(number(data, 'lon', -180, 180) * 1e7)
@@ -127,24 +119,6 @@ def encode_command(data, legacy=False):
         if command == 'goto':
             return GOTO, struct.pack('>iii', lat, lon, alt), ignored
         return WAYPOINT, struct.pack('>HiiiHHI', 1, lat, lon, alt, 0, 0, 100), ignored
-    if command == 'mission':
-        points = data.get('waypoints')
-        if not isinstance(points, list) or not 1 <= len(points) <= 50:
-            raise GatewayError('waypoints must contain 1..50 entries', 400)
-        payload = bytearray(struct.pack('>H', len(points)))
-        for point in points:
-            if not isinstance(point, dict):
-                raise GatewayError('waypoint must be an object', 400)
-            lat = round(number(point, 'lat', -90, 90) * 1e7)
-            lon = round(number(point, 'lon', -180, 180) * 1e7)
-            alt = round(number(point, 'alt', 0, 10000) * 100)
-            hold = number(point, 'hold_ms', 0, 65535, 0)
-            action = number(point, 'action', 0, 5, 0)
-            radius = number(point, 'radius_cm', 1, 2**32-1, 100)
-            if any(int(v) != v for v in (hold, action, radius)):
-                raise GatewayError('hold_ms/action/radius_cm must be integers', 400)
-            payload.extend(struct.pack('>iiiHHI', lat, lon, alt, int(hold), int(action), int(radius)))
-        return WAYPOINT, bytes(payload), ignored
     raise GatewayError('unknown command', 400)
 
 
@@ -156,7 +130,7 @@ async def receive(reader):
 
 
 class Session:
-    """One browser login -> one authenticated User connection, with bounded queues."""
+    """One User account -> one TCP connection; seq separates concurrent web requests."""
     def __init__(self, gateway, identity, key):
         self.gateway, self.identity, self.key = gateway, identity, key
         self.reader = self.writer = self.reader_task = None
@@ -169,7 +143,6 @@ class Session:
         self.sample_at = 0
         self.last_access = time.monotonic()
         self.closed = False
-        self.listeners = set()
 
     async def start(self):
         async def handshake():
@@ -207,7 +180,7 @@ class Session:
         self.seq = (self.seq + 1) & 0xffffffff or 1
         seq = self.seq
         future = asyncio.get_running_loop().create_future()
-        self.pending[seq] = (response, future, [])
+        self.pending[seq] = (response, future)
         try:
             await self.send(kind, seq, payload)
             return await asyncio.wait_for(future, self.gateway.command_timeout)
@@ -224,18 +197,6 @@ class Session:
                 # Retrieve any failure also when send() failed before awaiting future.
                 future.exception()
 
-    def emit(self, message):
-        for queue in self.listeners:
-            if queue.full():
-                if message.get('type') == 'telemetry':
-                    continue
-                # Close a saturated subscriber explicitly rather than lose an ACK.
-                while not queue.empty():
-                    queue.get_nowait()
-                queue.put_nowait({'type': 'connection', 'online': False, 'message': 'Slow web client'})
-                continue
-            queue.put_nowait(message)
-
     def update_sample(self, payload, seq=0):
         if len(payload) != 52:
             raise GatewayError('invalid telemetry payload', 502)
@@ -245,7 +206,6 @@ class Session:
         self.sample = decode_telemetry(payload, seq, self.home)
         self.available = True
         self.sample_at = time.monotonic()
-        self.emit({'type': 'telemetry', 'data': self.snapshot()})
 
     def snapshot(self):
         age = time.monotonic() - self.sample_at
@@ -271,7 +231,6 @@ class Session:
                         self.available = False
                     if code in (1, 2):
                         self.home = None
-                    self.emit({'type': 'event', 'code': code, 'message': payload[11:].decode('ascii', errors='replace')})
                 elif kind == STATUS:
                     if len(payload) != 55:
                         raise GatewayError('invalid status', 502)
@@ -280,17 +239,16 @@ class Session:
                     else:
                         self.available = False
                     self.complete(seq, kind, payload)
-                elif kind in (ACK, ERROR, HISTORY):
+                elif kind in (ACK, ERROR):
                     self.complete(seq, kind, payload)
         except asyncio.CancelledError:
             raise
         except (OSError, asyncio.IncompleteReadError, GatewayError, ValueError) as exc:
-            self.emit({'type': 'connection', 'online': False, 'message': 'C core disconnected'})
             print(f'[web] User {self.identity}: backend disconnected ({type(exc).__name__})', file=sys.stderr)
         finally:
             self.closed = True
             self.available = False
-            for _, future, _ in self.pending.values():
+            for _, future in self.pending.values():
                 if not future.done():
                     future.set_exception(GatewayError('C core disconnected'))
             if self.writer:
@@ -300,7 +258,7 @@ class Session:
         entry = self.pending.get(seq)
         if not entry:
             return
-        expected, future, chunks = entry
+        expected, future = entry
         if future.done():
             return
         if kind == ERROR:
@@ -321,17 +279,6 @@ class Session:
                     future.set_exception(GatewayError('UAV rejected command', 409, status))
                 else:
                     future.set_result({'ok': True, 'seq': seq, 'command_type': cmd, 'status': 0})
-        elif kind == HISTORY:
-            if len(payload) < 4:
-                future.set_exception(GatewayError('invalid history', 502))
-                return
-            status, count = struct.unpack_from('>HH', payload)
-            if status or len(payload) != 4 + count * 52 or len(chunks) + count > 4096:
-                future.set_exception(GatewayError('invalid history', 502))
-            elif count:
-                chunks.extend(decode_telemetry(payload[4+i*52:4+(i+1)*52], home=self.home) for i in range(count))
-            else:
-                future.set_result(chunks)
         else:
             future.set_result(payload)
 
@@ -373,35 +320,32 @@ class Gateway:
             raise web.HTTPUnauthorized(headers={'WWW-Authenticate': 'Basic realm="UAV server", charset="UTF-8"'}, text='User authentication required')
 
     async def session_for(self, request):
-        sid = request.cookies.get(COOKIE)
-        session = self.sessions.get(sid)
-        if session and not session.closed:
-            session.last_access = time.monotonic()
-            request['session_id'] = sid
-            return session
-        if session:
-            self.sessions.pop(sid, None)
-            await session.close()
+        # HTTP Basic is checked on every request; no separate cookie/login system.
         identity, key = self.credentials(request)
         async with self.lock:
+            session = self.sessions.get(identity)
+            if session and not session.closed:
+                session.last_access = time.monotonic()
+                return session
+            if session:
+                await session.close()
+                self.sessions.pop(identity)
             if len(self.sessions) >= 64:
-                raise GatewayError('too many browser sessions', 503)
+                raise GatewayError('too many connected Users', 503)
             session = Session(self, identity, key)
             try:
                 await session.start()
             except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError) as exc:
                 raise GatewayError('cannot connect to C core') from exc
-            sid = secrets.token_urlsafe(32)
-            self.sessions[sid] = session
-        request['session_id'] = sid
-        return session
+            self.sessions[identity] = session
+            return session
 
     async def reap(self):
         while True:
             await asyncio.sleep(30)
             now = time.monotonic()
             for sid, session in list(self.sessions.items()):
-                if session.closed or (not session.listeners and now - session.last_access > 900):
+                if session.closed or now - session.last_access > 900:
                     self.sessions.pop(sid, None)
                     await session.close()
 
@@ -409,15 +353,10 @@ class Gateway:
 STATE = web.AppKey('uav_gateway', Gateway)
 
 
-def set_session_cookie(response, request):
-    if 'session_id' in request:
-        response.set_cookie(COOKIE, request['session_id'], httponly=True, samesite='Strict', secure=request.secure, max_age=900)
-
-
 @web.middleware
 async def browser_session(request, handler):
     try:
-        if request.method == 'POST' or request.path == '/ws':
+        if request.method == 'POST':
             origin = request.headers.get('Origin')
             if origin and origin != f'{request.scheme}://{request.host}':
                 raise GatewayError('cross-origin control request rejected', 403)
@@ -426,7 +365,6 @@ async def browser_session(request, handler):
     except GatewayError as exc:
         response = web.json_response({'ok': False, 'error': str(exc), 'code': exc.code}, status=exc.status)
     if not response.prepared:
-        set_session_cookie(response, request)
         response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -461,86 +399,13 @@ async def command(request):
     return web.json_response(result)
 
 
-async def get_status(request):
-    session = request['session']
-    await session.request(GET_STATUS, b'', STATUS)
-    return web.json_response(session.snapshot())
-
-
-async def get_history(request):
-    try:
-        start = int(request.query.get('from_ms', 0))
-        end = int(request.query.get('to_ms', 2**64-1))
-        count = int(request.query.get('max_samples', 128))
-        if not 0 <= start <= end <= 2**64-1 or not 1 <= count <= 4096:
-            raise ValueError()
-    except ValueError as exc:
-        raise GatewayError('invalid history range/count', 400) from exc
-    samples = await request['session'].request(GET_HISTORY, struct.pack('>QQI', start, end, count), HISTORY)
-    return web.json_response({'ok': True, 'samples': samples})
-
-
-async def websocket(request):
-    session = request['session']
-    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384)
-    set_session_cookie(ws, request)
-    await ws.prepare(request)
-    queue = asyncio.Queue(maxsize=8)
-    session.listeners.add(queue)
-    queue.put_nowait({'type': 'connected', 'user': session.identity})
-    if session.available:
-        with contextlib.suppress(GatewayError):
-            queue.put_nowait({'type': 'telemetry', 'data': session.snapshot()})
-
-    async def output():
-        try:
-            while True:
-                message = await queue.get()
-                await asyncio.wait_for(ws.send_json(message), 2)
-                if message.get('type') == 'connection' and not message.get('online'):
-                    await ws.close(code=1011, message=b'C core disconnected')
-                    return
-        except (OSError, asyncio.TimeoutError):
-            await ws.close(code=1013, message=b'Slow web client')
-
-    task = asyncio.create_task(output())
-    try:
-        async for message in ws:
-            session.last_access = time.monotonic()
-            if message.type == WSMsgType.TEXT:
-                request_id = None
-                try:
-                    data = json.loads(message.data)
-                    if not isinstance(data, dict):
-                        raise GatewayError('JSON object required', 400)
-                    request_id = data.get('id')
-                    result = await execute(session, data)
-                    reply = {'type': 'ack', 'id': request_id, **result}
-                except (GatewayError, ValueError) as exc:
-                    reply = {'type': 'error', 'id': request_id, 'error': str(exc), 'code': getattr(exc, 'code', None)}
-                try:
-                    await asyncio.wait_for(queue.put(reply), 2)
-                except asyncio.TimeoutError:
-                    await ws.close(code=1013, message=b'Slow web client')
-                    break
-            elif message.type == WSMsgType.ERROR:
-                break
-    finally:
-        session.listeners.discard(queue)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, OSError):
-            await task
-    return ws
-
-
 def create_app(config='config/server.conf', core_host='127.0.0.1', core_port=None):
     app = web.Application(middlewares=[browser_session], client_max_size=16384)
     app[STATE] = Gateway(config, core_host, core_port)
     app.add_routes([
         web.get('/', index), web.get('/web_client.html', index),
-        web.get('/api/telemetry', get_telemetry), web.get('/api/status', get_status),
-        web.get('/api/history', get_history), web.post('/api/waypoint', command),
-        web.post('/api/command', command), web.get('/ws', websocket),
+        web.get('/api/telemetry', get_telemetry),
+        web.post('/api/waypoint', command), web.post('/api/command', command),
     ])
 
     async def lifecycle(application):
@@ -553,12 +418,7 @@ def create_app(config='config/server.conf', core_host='127.0.0.1', core_port=Non
         await asyncio.gather(*(s.close() for s in gateway.sessions.values()))
         gateway.sessions.clear()
 
-    async def stop_websockets(application):
-        for session in application[STATE].sessions.values():
-            session.emit({'type': 'connection', 'online': False})
-
     app.cleanup_ctx.append(lifecycle)
-    app.on_shutdown.append(stop_websockets)
     return app
 
 

@@ -55,6 +55,6 @@ void put_u32(uint8_t *p, uint32_t v);
 void put_u64(uint8_t *p, uint64_t v);
 void frame_pack(uint8_t *p, uint8_t type, uint32_t seq, uint32_t len);
 int frame_validate(const uint8_t *p);
-void sha256(const uint8_t *data, size_t len, uint8_t out[32]);
+int sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 int random_bytes(uint8_t *p, size_t n);
 #endif
