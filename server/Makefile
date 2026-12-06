@@ -1,42 +1,25 @@
-CC ?= gcc
-CFLAGS ?= -Wall -Wextra -O2 -Iinclude -pthread
-LDFLAGS ?= -pthread -lm
-
-SRC_DIR = src
-INC_DIR = include
-OBJ_DIR = build
-BIN_DIR = bin
-TARGET  = $(BIN_DIR)/uav_server
-
-SRCS = $(wildcard $(SRC_DIR)/*.c)
-OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
-
-.PHONY: all clean run
-
+CC = gcc
+PYTHON ?= python3
+CFLAGS ?= -std=c11 -Wall -Wextra -O2 -pthread -Iinclude
+LDLIBS = -pthread -lm
+SOURCES = $(wildcard src/*.c)
+HEADERS = $(wildcard include/*.h)
+TARGET = bin/uav_server
+.PHONY: all clean run test web test-web
 all: $(TARGET)
-
-$(TARGET): $(OBJS) | $(BIN_DIR)
-	@echo "Linking $@..."
-	$(CC) $(OBJS) -o $@ $(LDFLAGS)
-	@echo "================================================="
-	@echo " Biên dịch thành công: $@"
-	@echo " Khởi chạy bằng lệnh: ./bin/uav_server"
-	@echo "================================================="
-
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
-	@echo "Compiling $<..."
-	$(CC) $(CFLAGS) -c $< -o $@
-
-$(OBJ_DIR):
-	mkdir -p $(OBJ_DIR)
-
-$(BIN_DIR):
-	mkdir -p $(BIN_DIR)
-
-run: $(TARGET)
-	./$(TARGET) 8080
-
+$(TARGET): $(SOURCES) $(HEADERS)
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(SOURCES) -o $@ $(LDLIBS)
+run: all
+	./$(TARGET) config/server.conf
+web:
+	$(PYTHON) web_gateway.py --config config/server.conf
+test-web: all
+	$(PYTHON) tests/test_web_gateway.py
+test: all
+	python3 tests/test_protocol.py
+	python3 tests/test_server.py
+	python3 tests/test_backpressure.py
+	python3 tests/test_sim.py
 clean:
-	rm -rf $(OBJ_DIR) $(BIN_DIR)
-	@echo "Đã dọn dẹp thư mục build."
-
+	rm -f $(TARGET)

@@ -1,0 +1,7 @@
+/server/practice/
+/server/bin/
+/server/build/
+/server/.venv/
+/server/telemetry_log.csv*
+__pycache__/
+*.pyc

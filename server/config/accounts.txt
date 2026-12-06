@@ -1,0 +1,3 @@
+# DEMO accounts only: id role salt_hex sha256(salt || password)_hex
+uav01 1 00112233445566778899aabbccddeeff a8c7e4367718f9fccebef091e67ee4e03c1d6b19ef1f404111e30b35384572b7
+operator 2 00112233445566778899aabbccddeeff b37e0d5ddd4bc81f46f9d915d4e6f874b6ad37681df093214b7b5c705c51effd

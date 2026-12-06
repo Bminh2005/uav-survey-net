@@ -1,411 +1,788 @@
+#define _GNU_SOURCE
 #include "tcp_server.h"
+#include "config.h"
+#include "protocol.h"
+#include "storage.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <math.h>
-#include <time.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
+#include <time.h>
+#include <unistd.h>
 
-// Chuyển đổi float giữa Big-Endian (Network) và Host
-float ntohf(float val) {
-    uint32_t tmp;
-    memcpy(&tmp, &val, sizeof(tmp));
-    tmp = ntohl(tmp);
-    float res;
-    memcpy(&res, &tmp, sizeof(res));
-    return res;
-}
+#define CLIENT_MAX 128
+#define RING_CAP 4096
+#define OUT_MAX (1024u * 1024u)
+#define IN_CAP (HEADER_SIZE + MAX_PAYLOAD)
+#define PENDING_MAX 256
 
-float htonf(float val) {
-    uint32_t tmp;
-    memcpy(&tmp, &val, sizeof(tmp));
-    tmp = htonl(tmp);
-    float res;
-    memcpy(&res, &tmp, sizeof(res));
-    return res;
-}
-
-// Đọc chính xác num_bytes từ TCP socket
-int recv_exact(int sock_fd, void *buffer, size_t num_bytes) {
-    size_t total = 0;
-    char *ptr = (char *)buffer;
-    while (total < num_bytes) {
-        ssize_t n = recv(sock_fd, ptr + total, num_bytes - total, 0);
-        if (n <= 0) return -1;
-        total += n;
-    }
-    return 0;
-}
-
-// Gửi gói tin nhị phân chuẩn Header + Payload
-static int send_message(int sock_fd, uint8_t msg_type, uint8_t status, const void *payload, uint32_t payload_len) {
-    MessageHeader hdr;
-    hdr.magic = htons(SYNC_MAGIC);
-    hdr.msg_type = msg_type;
-    hdr.status = status;
-    hdr.payload_len = htonl(payload_len);
-
-    if (send(sock_fd, &hdr, sizeof(MessageHeader), 0) < 0) return -1;
-    if (payload_len > 0 && payload != NULL) {
-        if (send(sock_fd, payload, payload_len, 0) < 0) return -1;
-    }
-    return 0;
-}
-
-// Luồng phát Telemetry UDP 20Hz (50ms)
-static void *uav_telemetry_thread(void *arg) {
-    TcpServer *server = (TcpServer *)arg;
-    uint32_t count = 0;
-    struct timespec start_time;
-    clock_gettime(CLOCK_MONOTONIC, &start_time);
-
-    printf("[UDP] Kích hoạt luồng phát Telemetry 20Hz tới cổng %d...\n", server->udp_port);
-
-    while (server->running) {
-        usleep(50000); // 50ms = 20Hz
-
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        uint32_t elapsed_ms = (uint32_t)((now.tv_sec - start_time.tv_sec) * 1000 + 
-                                         (now.tv_nsec - start_time.tv_nsec) / 1000000);
-
-        pthread_mutex_lock(&server->lock);
-        SimpleDrone *d = &server->drone;
-
-        // 1. Cập nhật vị trí di chuyển theo mục tiêu
-        if (d->has_target) {
-            float d_lat = d->target_lat - d->lat;
-            float d_lon = d->target_lon - d->lon;
-            float dist = sqrtf(d_lat * d_lat + d_lon * d_lon);
-
-            if (dist < 0.00002f) {
-                // Đã tới mục tiêu
-                d->lat = d->target_lat;
-                d->lon = d->target_lon;
-                d->speed = 0.0f;
-                d->has_target = false;
-                if (d->flight_mode == FLIGHT_MODE_AUTO_RTL) {
-                    d->target_alt = 0.0f; // Về tới trạm gốc thì hạ cánh
-                }
-            } else {
-                // Di chuyển một bước nhỏ về phía mục tiêu
-                float step = (dist < 0.000015f) ? dist : 0.000015f;
-                d->lat += (d_lat / dist) * step;
-                d->lon += (d_lon / dist) * step;
-                d->speed = 1.5f;
-
-                float yaw_deg = atan2f(d_lon, d_lat) * 180.0f / 3.14159f;
-                if (yaw_deg < 0.0f) yaw_deg += 360.0f;
-                d->yaw = yaw_deg;
-            }
-        }
-
-        // 2. Cập nhật độ cao
-        if (d->alt < d->target_alt) {
-            d->alt += 0.1f;
-            if (d->alt > d->target_alt) d->alt = d->target_alt;
-        } else if (d->alt > d->target_alt) {
-            d->alt -= 0.1f;
-            if (d->alt < d->target_alt) d->alt = d->target_alt;
-        }
-
-        if (d->target_alt == 0.0f && d->alt == 0.0f && !d->has_target) {
-            if (d->flight_mode != FLIGHT_MODE_IDLE) {
-                d->flight_mode = FLIGHT_MODE_LANDED;
-            }
-        }
-
-        // 3. Tiêu hao pin khi đang bay
-        if (d->alt > 0.5f && d->battery > 5) {
-            if (count % 40 == 0) d->battery--;
-        }
-
-        // Đóng gói Payload Telemetry (34 bytes)
-        TelemetryPayload telem;
-        telem.timestamp_ms = htonl(elapsed_ms);
-        telem.latitude = htonf(d->lat);
-        telem.longitude = htonf(d->lon);
-        telem.altitude = htonf(d->alt);
-        telem.roll = 0.0f;
-        telem.pitch = 0.0f;
-        telem.yaw = htonf(d->yaw);
-        telem.speed = htonf(d->speed);
-        telem.battery = d->battery;
-        telem.flight_mode = d->flight_mode;
-
-        float cur_lat = d->lat;
-        float cur_lon = d->lon;
-        float cur_alt = d->alt;
-        float cur_spd = d->speed;
-        uint8_t cur_bat = d->battery;
-        uint8_t cur_mode = d->flight_mode;
-
-        pthread_mutex_unlock(&server->lock);
-
-        // Đóng gói hoàn chỉnh: Header (8B) + Payload (34B) = 42B
-        uint8_t packet[sizeof(MessageHeader) + sizeof(TelemetryPayload)];
-        MessageHeader *hdr = (MessageHeader *)packet;
-        hdr->magic = htons(SYNC_MAGIC);
-        hdr->msg_type = OP_TELEMETRY;
-        hdr->status = 0;
-        hdr->payload_len = htonl(sizeof(TelemetryPayload));
-        memcpy(packet + sizeof(MessageHeader), &telem, sizeof(TelemetryPayload));
-
-        // Phát UDP tới client kết nối và localhost:8081
-        if (server->has_client) {
-            sendto(server->udp_fd, packet, sizeof(packet), 0,
-                   (struct sockaddr *)&server->client_addr, sizeof(server->client_addr));
-        }
-
-        struct sockaddr_in local_addr;
-        memset(&local_addr, 0, sizeof(local_addr));
-        local_addr.sin_family = AF_INET;
-        local_addr.sin_port = htons(server->udp_port);
-        inet_pton(AF_INET, "127.0.0.1", &local_addr.sin_addr);
-        sendto(server->udp_fd, packet, sizeof(packet), 0,
-               (struct sockaddr *)&local_addr, sizeof(local_addr));
-
-        count++;
-        if (count % 40 == 1) { // In log định kỳ mỗi 2 giây
-            printf("[UDP 20Hz] Pos: (%+.6f, %+.6f) | Cao: %4.1fm | Spd: %3.1fm/s | Pin: %d%% | Mode: %d\n",
-                   cur_lat, cur_lon, cur_alt, cur_spd, cur_bat, cur_mode);
-        }
-    }
-
-    return NULL;
-}
-
-// Luồng xử lý từng Client kết nối TCP
 typedef struct {
-    TcpServer *server;
-    int client_fd;
-    struct sockaddr_in client_addr;
-} ClientTask;
+    int fd, dead, role, failures, subscribed, rate;
+    unsigned generation;
+    uint8_t nonce[16], token[16], *in, *out;
+    size_t inlen, outlen, outpos;
+    uint64_t accepted, last_pong, next_ping, last_push;
+    uint32_t ping_seq, acked_ping;
+    struct in_addr ip;
+    char id[32];
+} client_t;
+typedef struct {
+    int used, owner;
+    unsigned generation;
+    uint32_t wire_seq, user_seq;
+    uint8_t type;
+    uint64_t expires;
+} pending_t;
+typedef struct {
+    int ep, listen_fd, udp_fd, uav;
+    unsigned generation;
+    uint32_t next_seq, last_udp;
+    int have_seq, have_sample, have_home, low, rtl_requested;
+    uint8_t last_flags;
+    int32_t home_lat, home_lon;
+    uint64_t last_telem;
+    unsigned long lost, bad_udp;
+    config_t cfg;
+    account_t accounts[ACCOUNT_MAX];
+    size_t account_count;
+    client_t clients[CLIENT_MAX];
+    pending_t pending[PENDING_MAX];
+    sample_t ring[RING_CAP];
+    size_t ring_head, ring_count;
+    storage_t storage;
+} server_t;
 
-static void *client_thread(void *arg) {
-    ClientTask *task = (ClientTask *)arg;
-    TcpServer *server = task->server;
-    int client_fd = task->client_fd;
-
-    char ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &task->client_addr.sin_addr, ip, sizeof(ip));
-    int port = ntohs(task->client_addr.sin_port);
-    printf("\n[TCP] Client đã kết nối từ %s:%d\n", ip, port);
-
-    // Lưu thông tin địa chỉ UDP của client
-    pthread_mutex_lock(&server->lock);
-    server->client_addr = task->client_addr;
-    server->client_addr.sin_port = htons(server->udp_port);
-    server->has_client = true;
-    pthread_mutex_unlock(&server->lock);
-
-    free(task);
-
-    uint8_t payload[1024];
-
-    while (server->running) {
-        MessageHeader hdr;
-        if (recv_exact(client_fd, &hdr, sizeof(MessageHeader)) != 0) break;
-
-        uint16_t magic = ntohs(hdr.magic);
-        uint8_t msg_type = hdr.msg_type;
-        uint32_t plen = ntohl(hdr.payload_len);
-
-        if (magic != SYNC_MAGIC) {
-            printf("[TCP] Gói tin sai Magic (0x%04X != 0x%04X)!\n", magic, SYNC_MAGIC);
+static uint64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+static uint64_t wall_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+/** @brief Update level-triggered readiness without blocking the event loop. */
+static int interest(server_t *s, client_t *c) {
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP};
+    ev.data.fd = c->fd;
+    if (c->outlen > c->outpos)
+        ev.events |= EPOLLOUT;
+    if (epoll_ctl(s->ep, EPOLL_CTL_MOD, c->fd, &ev) < 0) {
+        c->dead = 1;
+        return -1;
+    }
+    return 0;
+}
+/** Queue a frame; only the event-loop thread owns client buffers. */
+static int enqueue(server_t *s, client_t *c, uint8_t type, uint32_t seq, const uint8_t *p,
+                   uint32_t len) {
+    if (c->dead)
+        return -1;
+    size_t pending = c->outlen - c->outpos, need = HEADER_SIZE + len;
+    if (need > OUT_MAX - pending) {
+        if (type == TELEMETRY_PUSH) {
+            c->subscribed = 0;
+            fprintf(stderr, "SLOW_CLIENT id=%s unsubscribed\n", c->id);
+            return -1;
+        }
+        c->dead = 1;
+        return -1;
+    }
+    if (c->outpos)
+        memmove(c->out, c->out + c->outpos, pending);
+    c->outpos = 0;
+    c->outlen = pending;
+    uint8_t *next = realloc(c->out, pending + need);
+    if (!next) {
+        c->dead = 1;
+        return -1;
+    }
+    c->out = next;
+    frame_pack(c->out + pending, type, seq, len);
+    if (len)
+        memcpy(c->out + pending + HEADER_SIZE, p, len);
+    c->outlen += need;
+    return interest(s, c);
+}
+static void error_reply(server_t *s, client_t *c, uint32_t seq, int code, const char *msg) {
+    uint8_t p[258];
+    size_t n = strlen(msg);
+    if (n > 255)
+        n = 255;
+    put_u16(p, (uint16_t)code);
+    p[2] = (uint8_t)n;
+    memcpy(p + 3, msg, n);
+    enqueue(s, c, ERROR_MSG, seq, p, (uint32_t)n + 3);
+}
+static void event_users(server_t *s, uint16_t code, const char *msg) {
+    uint8_t p[266];
+    size_t n = strlen(msg);
+    if (n > 255)
+        n = 255;
+    put_u16(p, code);
+    put_u64(p + 2, wall_ms());
+    p[10] = (uint8_t)n;
+    memcpy(p + 11, msg, n);
+    fprintf(stderr, "[event %u] %s\n", code, msg);
+    for (int i = 0; i < CLIENT_MAX; i++)
+        if (s->clients[i].fd >= 0 && s->clients[i].role == 2)
+            enqueue(s, &s->clients[i], EVENT, 0, p, (uint32_t)n + 11);
+}
+static void ack_user(server_t *s, pending_t *r, const uint8_t *ack, int status) {
+    if (r->owner >= 0) {
+        client_t *c = &s->clients[r->owner];
+        if (c->fd >= 0 && c->generation == r->generation) {
+            uint8_t p[7];
+            if (ack)
+                memcpy(p, ack, 7);
+            else {
+                put_u16(p, (uint16_t)status);
+                p[2] = r->type;
+            }
+            put_u32(p + 3, r->user_seq);
+            enqueue(s, c, CMD_ACK, r->user_seq, p, 7);
+        }
+    }
+    r->used = 0;
+}
+static void disconnect_client(server_t *s, int idx) {
+    client_t *c = &s->clients[idx];
+    if (c->fd < 0)
+        return;
+    epoll_ctl(s->ep, EPOLL_CTL_DEL, c->fd, NULL);
+    close(c->fd);
+    free(c->in);
+    free(c->out);
+    c->fd = -1;
+    c->in = NULL;
+    c->out = NULL;
+    if (idx == s->uav) {
+        s->uav = -1;
+        s->have_seq = 0;
+        s->have_home = 0;
+        s->rtl_requested = 0;
+        event_users(s, 1, "UAV_OFFLINE");
+        for (int i = 0; i < PENDING_MAX; i++)
+            if (s->pending[i].used)
+                ack_user(s, &s->pending[i], NULL, ERR_UAV_OFFLINE);
+    }
+    for (int i = 0; i < PENDING_MAX; i++)
+        if (s->pending[i].used && s->pending[i].owner == idx)
+            s->pending[i].owner = -1;
+}
+static int command_valid(uint8_t type, const uint8_t *p, uint32_t n) {
+    if (type == CMD_TAKEOFF || type == CMD_LAND || type == CMD_RTL || type == CMD_ARM)
+        return n ? ERR_BAD_FRAME : OK;
+    if (type == CMD_SET_MODE)
+        return n == 1 && p[0] <= 2 ? OK : ERR_BAD_FRAME;
+    if (type == CMD_GOTO || type == CMD_WAYPOINT) {
+        uint32_t count = 1, offset = 0, step = 12;
+        if (type == CMD_WAYPOINT) {
+            if (n < 2)
+                return ERR_BAD_FRAME;
+            count = get_u16(p);
+            offset = 2;
+            step = 20;
+            if (!count || count > MAX_WAYPOINTS_V1)
+                return ERR_WAYPOINT_COUNT;
+        }
+        if (n != offset + count * step)
+            return ERR_BAD_FRAME;
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t *v = p + offset + i * step;
+            int32_t lat = (int32_t)get_u32(v), lon = (int32_t)get_u32(v + 4),
+                    alt = (int32_t)get_u32(v + 8);
+            if (lat < -900000000 || lat > 900000000 || lon < -1800000000 || lon > 1800000000 ||
+                alt < 0 || alt > 1000000)
+                return ERR_INVALID_COORD;
+            if (step == 20 && (get_u16(v + 14) > 5 || get_u32(v + 16) == 0))
+                return ERR_BAD_FRAME;
+        }
+        return OK;
+    }
+    return ERR_UNKNOWN_TYPE;
+}
+/** @brief Remap User sequences so concurrent clients cannot receive each other's ACK. */
+static int forward_command(server_t *s, int owner, uint8_t type, uint32_t seq, const uint8_t *p,
+                           uint32_t n) {
+    if (s->uav < 0 || s->clients[s->uav].dead)
+        return ERR_UAV_OFFLINE;
+    if (s->have_sample && (s->last_flags & 4) && type != CMD_RTL) {
+        sample_t *last = &s->ring[(s->ring_head + s->ring_count - 1) % RING_CAP];
+        int landed = last->data[32] == 6 && get_u32(last->data + 16) == 0;
+        if (!(landed && type == CMD_ARM))
+            return ERR_BUSY;
+    }
+    pending_t *r = NULL;
+    for (int i = 0; i < PENDING_MAX; i++)
+        if (!s->pending[i].used) {
+            r = &s->pending[i];
             break;
         }
-
-        if (plen > 0) {
-            if (plen > sizeof(payload)) break;
-            if (recv_exact(client_fd, payload, plen) != 0) break;
+    if (!r)
+        return ERR_BUSY;
+    uint32_t wire = ++s->next_seq;
+    if (!wire)
+        wire = ++s->next_seq;
+    *r = (pending_t){.used = 1,
+                     .owner = owner,
+                     .wire_seq = wire,
+                     .user_seq = seq,
+                     .type = type,
+                     .expires = now_ms() + (uint64_t)s->cfg.command_ms};
+    if (owner >= 0)
+        r->generation = s->clients[owner].generation;
+    if (enqueue(s, &s->clients[s->uav], type, wire, p, n)) {
+        r->used = 0;
+        return ERR_UAV_OFFLINE;
+    }
+    return OK;
+}
+/** @brief Verify a per-connection challenge and assign a random session token. */
+static void authenticate(server_t *s, client_t *c, uint32_t seq, const uint8_t *p, uint32_t n) {
+    if (n < 34 || p[1] == 0 || p[1] > 31 || n != (uint32_t)34 + p[1] || (p[0] != 1 && p[0] != 2) ||
+        memchr(p + 2, 0, p[1])) {
+        error_reply(s, c, seq, ERR_BAD_FRAME, "AUTH payload");
+        return;
+    }
+    char id[32] = {0};
+    memcpy(id, p + 2, p[1]);
+    account_t *account = NULL;
+    for (size_t i = 0; i < s->account_count; i++)
+        if (s->accounts[i].role == p[0] && !strcmp(s->accounts[i].id, id))
+            account = &s->accounts[i];
+    uint8_t material[48] = {0}, expected[32];
+    memcpy(material, c->nonce, 16);
+    if (account)
+        memcpy(material + 16, account->hash, 32);
+    sha256(material, 48, expected);
+    unsigned diff = 0;
+    for (int i = 0; i < 32; i++)
+        diff |= expected[i] ^ p[2 + p[1] + i];
+    uint8_t response[18] = {0};
+    if (!account || diff || (p[0] == 1 && s->uav >= 0)) {
+        put_u16(response, ERR_AUTH);
+        enqueue(s, c, AUTH_RES, seq, response, 2);
+        if (++c->failures >= 3)
+            c->dead = 1;
+        return;
+    }
+    if (random_bytes(c->token, 16)) {
+        c->dead = 1;
+        return;
+    }
+    c->role = p[0];
+    strcpy(c->id, id);
+    c->last_pong = now_ms();
+    c->next_ping = c->last_pong + (uint64_t)s->cfg.ping_ms;
+    memcpy(response + 2, c->token, 16);
+    enqueue(s, c, AUTH_RES, seq, response, 18);
+    if (c->role == 1) {
+        s->uav = (int)(c - s->clients);
+        s->have_seq = 0;
+        s->have_sample = 0;
+        s->have_home = 0;
+        s->low = 0;
+        s->rtl_requested = 0;
+        event_users(s, 2, "UAV_ONLINE");
+    }
+    fprintf(stderr, "[auth] role=%d id=%s\n", c->role, c->id);
+}
+static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq, const uint8_t *p,
+                           uint32_t n) {
+    if (!c->role) {
+        if (type == AUTH_REQ)
+            authenticate(s, c, seq, p, n);
+        else
+            error_reply(s, c, seq, ERR_NOT_AUTH, "authenticate first");
+        return;
+    }
+    if (type == PING || type == PONG) {
+        if (n) {
+            error_reply(s, c, seq, ERR_BAD_FRAME, "heartbeat payload");
+            return;
         }
-
-        // 1. Xác thực AUTH_REQ (0x01)
-        if (msg_type == OP_AUTH_REQ) {
-            AuthReqPayload *req = (AuthReqPayload *)payload;
-            char dev[17] = {0};
-            strncpy(dev, req->device_id, 16);
-            printf("[TCP] Xác thực thành công cho thiết bị: '%s'\n", dev);
-
-            AuthResPayload res;
-            memset(&res, 0, sizeof(res));
-            res.status_code = 0;
-            strncpy(res.session_token, "TOK_UAV_OK", sizeof(res.session_token));
-            send_message(client_fd, OP_AUTH_RES, 0, &res, sizeof(res));
+        if (type == PING)
+            enqueue(s, c, PONG, seq, NULL, 0);
+        else if (seq && seq == c->ping_seq && seq != c->acked_ping) {
+            c->acked_ping = seq;
+            c->last_pong = now_ms();
         }
-        // 2. Lệnh nạp danh sách tọa độ CMD_WAYPOINT (0x04)
-        else if (msg_type == OP_CMD_WAYPOINT) {
-            if (plen >= 2) {
-                uint16_t count = ntohs(*(uint16_t *)payload);
-                printf("[TCP] Nhận lệnh CMD_WAYPOINT gồm %u điểm:\n", count);
-                WaypointItem *wps = (WaypointItem *)(payload + 2);
-                for (uint16_t i = 0; i < count && i < MAX_WAYPOINTS; i++) {
-                    float lat = ntohf(wps[i].latitude);
-                    float lon = ntohf(wps[i].longitude);
-                    float alt = ntohf(wps[i].altitude);
-                    float spd = ntohf(wps[i].speed);
-                    printf("  + Điểm %u: Lat=%.6f, Lon=%.6f, Cao=%.1fm, Tốc độ=%.1fm/s\n",
-                           i + 1, lat, lon, alt, spd);
-
-                    if (i == 0) { // Lấy điểm đầu tiên làm mục tiêu bay
-                        pthread_mutex_lock(&server->lock);
-                        server->drone.target_lat = lat;
-                        server->drone.target_lon = lon;
-                        server->drone.target_alt = (alt < 1.0f) ? 15.0f : alt;
-                        server->drone.has_target = true;
-                        server->drone.flight_mode = FLIGHT_MODE_MISSION;
-                        pthread_mutex_unlock(&server->lock);
-                    }
-                }
-                send_message(client_fd, OP_PONG, 0, NULL, 0);
+        return;
+    }
+    if (c->role == 1) {
+        if (type != CMD_ACK) {
+            error_reply(s, c, seq, ERR_UNAUTHORIZED, "UAV may only ACK/PONG");
+            return;
+        }
+        if (n != 7) {
+            error_reply(s, c, seq, ERR_BAD_FRAME, "ACK payload");
+            return;
+        }
+        for (int i = 0; i < PENDING_MAX; i++) {
+            pending_t *r = &s->pending[i];
+            if (r->used && r->wire_seq == get_u32(p + 3) && seq == r->wire_seq && r->type == p[2]) {
+                ack_user(s, r, p, 0);
+                return;
             }
         }
-        // 3. Lệnh can thiệp tức thời CMD_ACTION (0x05)
-        else if (msg_type == OP_CMD_ACTION) {
-            if (plen >= sizeof(CmdActionPayload)) {
-                CmdActionPayload *act = (CmdActionPayload *)payload;
-                pthread_mutex_lock(&server->lock);
-                if (act->action_type == ACTION_TAKEOFF) {
-                    server->drone.target_alt = 15.0f;
-                    server->drone.flight_mode = FLIGHT_MODE_MISSION;
-                    printf("[TCP] Lệnh TAKEOFF -> Cất cánh lên 15m!\n");
-                } else if (act->action_type == ACTION_LAND) {
-                    server->drone.target_alt = 0.0f;
-                    server->drone.has_target = false;
-                    printf("[TCP] Lệnh LAND -> Đang hạ cánh!\n");
-                } else if (act->action_type == ACTION_RTL) {
-                    server->drone.target_lat = 0.0f;
-                    server->drone.target_lon = 0.0f;
-                    server->drone.target_alt = 15.0f;
-                    server->drone.has_target = true;
-                    server->drone.flight_mode = FLIGHT_MODE_AUTO_RTL;
-                    printf("[TCP] Lệnh RTL -> Quay về trạm gốc (0, 0)!\n");
-                }
-                pthread_mutex_unlock(&server->lock);
+        error_reply(s, c, seq, ERR_BAD_FRAME, "unknown ACK sequence");
+        return;
+    }
+    if (type >= CMD_TAKEOFF && type <= CMD_SET_MODE) {
+        int rc = command_valid(type, p, n);
+        if (!rc)
+            rc = forward_command(s, (int)(c - s->clients), type, seq, p, n);
+        if (rc)
+            error_reply(s, c, seq, rc, "command rejected");
+        return;
+    }
+    if (type == CMD_ACK || type == TELEMETRY) {
+        error_reply(s, c, seq, ERR_UNAUTHORIZED, "USER role");
+        return;
+    }
+    if (type == SUBSCRIBE) {
+        if (n != 5 || get_u32(p) != 1 || p[4] > 20) {
+            error_reply(s, c, seq, ERR_BAD_FRAME, "uav_id=1 rate=0..20");
+            return;
+        }
+        c->subscribed = 1;
+        c->rate = p[4];
+        c->last_push = 0;
+        return;
+    }
+    if (type == UNSUBSCRIBE) {
+        if (n)
+            error_reply(s, c, seq, ERR_BAD_FRAME, "empty payload required");
+        else
+            c->subscribed = 0;
+        return;
+    }
+    if (type == GET_STATUS) {
+        if (n) {
+            error_reply(s, c, seq, ERR_BAD_FRAME, "empty payload required");
+            return;
+        }
+        uint8_t response[55] = {0};
+        put_u16(response, s->uav >= 0 && s->have_sample ? OK : ERR_UAV_OFFLINE);
+        if (s->have_sample) {
+            size_t i = (s->ring_head + s->ring_count - 1) % RING_CAP;
+            memcpy(response + 2, s->ring[i].data, 52);
+            response[54] = s->ring[i].data[32];
+        }
+        enqueue(s, c, STATUS_RES, seq, response, 55);
+        return;
+    }
+    if (type == GET_HISTORY) {
+        if (n != 20 || get_u64(p) > get_u64(p + 8) || get_u32(p + 16) == 0) {
+            error_reply(s, c, seq, ERR_BAD_FRAME, "history range/count");
+            return;
+        }
+        uint8_t response[4 + 52 * 64] = {0};
+        uint16_t count = 0;
+        uint32_t remaining = get_u32(p + 16);
+        if (remaining > RING_CAP)
+            remaining = RING_CAP;
+        for (size_t i = 0; i < s->ring_count && remaining; i++) {
+            sample_t *sample = &s->ring[(s->ring_head + i) % RING_CAP];
+            uint64_t stamp = get_u64(sample->data);
+            if (stamp < get_u64(p) || stamp > get_u64(p + 8))
+                continue;
+            memcpy(response + 4 + 52 * count, sample->data, 52);
+            count++;
+            remaining--;
+            if (count == 64) {
+                put_u16(response + 2, count);
+                enqueue(s, c, HISTORY_RES, seq, response, 4 + 52 * count);
+                count = 0;
             }
         }
-        // 4. Nhịp tim PING (0x0A)
-        else if (msg_type == OP_PING) {
-            send_message(client_fd, OP_PONG, 0, NULL, 0);
+        if (count) {
+            put_u16(response + 2, count);
+            enqueue(s, c, HISTORY_RES, seq, response, 4 + 52 * count);
         }
+        put_u16(response + 2, 0);
+        enqueue(s, c, HISTORY_RES, seq, response, 4);
+        return;
     }
-
-    printf("[TCP] Đã ngắt kết nối với %s:%d\n", ip, port);
-    close(client_fd);
-    return NULL;
+    error_reply(s, c, seq, ERR_UNKNOWN_TYPE, "unknown opcode");
 }
-
-// Khởi tạo máy chủ
-bool tcp_server_init(TcpServer *server, int tcp_port, int udp_port) {
-    if (!server) return false;
-    memset(server, 0, sizeof(TcpServer));
-
-    server->tcp_port = (tcp_port > 0) ? tcp_port : DEFAULT_TCP_PORT;
-    server->udp_port = (udp_port > 0) ? udp_port : DEFAULT_UDP_PORT;
-
-    pthread_mutex_init(&server->lock, NULL);
-
-    // Trạng thái ban đầu của drone
-    server->drone.lat = 0.0f;
-    server->drone.lon = 0.0f;
-    server->drone.alt = 0.0f;
-    server->drone.battery = 100;
-    server->drone.flight_mode = FLIGHT_MODE_IDLE;
-
-    // 1. Tạo socket TCP
-    server->tcp_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server->tcp_listen_fd < 0) return false;
-
-    int opt = 1;
-    setsockopt(server->tcp_listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct sockaddr_in srv_addr;
-    memset(&srv_addr, 0, sizeof(srv_addr));
-    srv_addr.sin_family = AF_INET;
-    srv_addr.sin_addr.s_addr = INADDR_ANY;
-    srv_addr.sin_port = htons(server->tcp_port);
-
-    if (bind(server->tcp_listen_fd, (struct sockaddr *)&srv_addr, sizeof(srv_addr)) < 0) {
-        close(server->tcp_listen_fd);
-        return false;
+/** @brief Receive once, then extract every complete length-prefixed frame. */
+static void read_client(server_t *s, client_t *c) {
+    ssize_t n = recv(c->fd, c->in + c->inlen, IN_CAP - c->inlen, 0);
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            c->dead = 1;
+        return;
     }
-    if (listen(server->tcp_listen_fd, 5) < 0) {
-        close(server->tcp_listen_fd);
-        return false;
+    if (!n) {
+        c->dead = 1;
+        return;
     }
-
-    // 2. Tạo socket UDP
-    server->udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (server->udp_fd < 0) {
-        close(server->tcp_listen_fd);
-        return false;
+    c->inlen += (size_t)n;
+    size_t offset = 0;
+    while (!c->dead && c->inlen - offset >= HEADER_SIZE) {
+        uint8_t *h = c->in + offset;
+        int rc = frame_validate(h);
+        if (rc) {
+            fprintf(stderr, "[frame] fd=%d error=%d\n", c->fd, rc);
+            c->dead = 1;
+            break;
+        }
+        uint32_t len = get_u32(h + 8);
+        if (c->inlen - offset < HEADER_SIZE + len)
+            break;
+        handle_message(s, c, h[3], get_u32(h + 4), h + 12, len);
+        offset += HEADER_SIZE + len;
     }
-
-    server->running = true;
-
-    // 3. Khởi tạo luồng phát Telemetry 20Hz
-    pthread_create(&server->udp_thread, NULL, uav_telemetry_thread, server);
-
-    return true;
+    memmove(c->in, c->in + offset, c->inlen - offset);
+    c->inlen -= offset;
+    if (c->inlen == IN_CAP)
+        c->dead = 1;
 }
-
-// Chạy vòng lặp lắng nghe kết nối TCP
-void tcp_server_run(TcpServer *server) {
-    if (!server || !server->running) return;
-
-    printf("==================================================\n");
-    printf("  🚁 UAV SURVEY NET - SERVER C/C++\n");
-    printf(" * Cổng TCP Lệnh:      %d\n", server->tcp_port);
-    printf(" * Cổng UDP Telemetry: %d (20Hz)\n", server->udp_port);
-    printf("==================================================\n");
-
-    while (server->running) {
-        struct sockaddr_in client_addr;
-        socklen_t addr_len = sizeof(client_addr);
-        int client_fd = accept(server->tcp_listen_fd, (struct sockaddr *)&client_addr, &addr_len);
-        if (client_fd < 0) {
-            if (!server->running) break;
+/** @brief Advance partial writes only on EPOLLOUT; retain unsent bytes. */
+static void write_client(server_t *s, client_t *c) {
+    if (c->outpos == c->outlen)
+        return;
+    ssize_t n = send(c->fd, c->out + c->outpos, c->outlen - c->outpos, MSG_NOSIGNAL);
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            c->dead = 1;
+        return;
+    }
+    if (!n) {
+        c->dead = 1;
+        return;
+    }
+    c->outpos += (size_t)n;
+    if (c->outpos == c->outlen) {
+        free(c->out);
+        c->out = NULL;
+        c->outpos = c->outlen = 0;
+    }
+    interest(s, c);
+}
+static void accept_clients(server_t *s) {
+    for (int budget = 0; budget < CLIENT_MAX; budget++) {
+        struct sockaddr_in addr;
+        socklen_t len = sizeof(addr);
+        int fd =
+            accept4(s->listen_fd, (struct sockaddr *)&addr, &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                perror("accept");
+            break;
+        }
+        int i;
+        for (i = 0; i < CLIENT_MAX; i++)
+            if (s->clients[i].fd < 0)
+                break;
+        if (i == CLIENT_MAX) {
+            close(fd);
             continue;
         }
-
-        ClientTask *task = (ClientTask *)malloc(sizeof(ClientTask));
-        if (task) {
-            task->server = server;
-            task->client_fd = client_fd;
-            task->client_addr = client_addr;
-
-            pthread_t tid;
-            if (pthread_create(&tid, NULL, client_thread, task) == 0) {
-                pthread_detach(tid);
-            } else {
-                close(client_fd);
-                free(task);
+        int send_buffer = 65536;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer))) {
+            close(fd);
+            continue;
+        }
+        client_t *c = &s->clients[i];
+        memset(c, 0, sizeof(*c));
+        c->fd = fd;
+        c->generation = ++s->generation;
+        c->accepted = now_ms();
+        c->ip = addr.sin_addr;
+        c->in = malloc(IN_CAP);
+        if (!c->in || random_bytes(c->nonce, 16)) {
+            c->dead = 1;
+            continue;
+        }
+        struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP};
+        ev.data.fd = fd;
+        if (epoll_ctl(s->ep, EPOLL_CTL_ADD, fd, &ev) < 0) {
+            c->dead = 1;
+            continue;
+        }
+        enqueue(s, c, AUTH_CHALLENGE, 0, c->nonce, 16);
+    }
+}
+static int telemetry_valid(const uint8_t *p) {
+    int32_t lat = (int32_t)get_u32(p + 8), lon = (int32_t)get_u32(p + 12),
+            alt = (int32_t)get_u32(p + 16);
+    return lat >= -900000000 && lat <= 900000000 && lon >= -1800000000 && lon <= 1800000000 &&
+           alt >= 0 && alt <= 1000000 && p[32] <= 6 && get_u16(p + 38) <= 10000;
+}
+/** @brief Validate session-bound datagrams, retain history, fan out and queue storage. */
+static void receive_udp(server_t *s) {
+    for (int budget = 0; budget < 64; budget++) {
+        uint8_t packet[12 + 16 + 52];
+        struct sockaddr_in src;
+        socklen_t slen = sizeof(src);
+        ssize_t n =
+            recvfrom(s->udp_fd, packet, sizeof(packet), MSG_TRUNC, (struct sockaddr *)&src, &slen);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                perror("recvfrom");
+            break;
+        }
+        if (n != (ssize_t)sizeof(packet) || frame_validate(packet) || packet[3] != TELEMETRY ||
+            get_u32(packet + 8) != 68 || s->uav < 0) {
+            s->bad_udp++;
+            continue;
+        }
+        client_t *uav = &s->clients[s->uav];
+        uint8_t *p = packet + 28;
+        if (uav->dead || src.sin_addr.s_addr != uav->ip.s_addr ||
+            memcmp(packet + 12, uav->token, 16) || !telemetry_valid(p)) {
+            s->bad_udp++;
+            continue;
+        }
+        uint32_t seq = get_u32(packet + 4), delta = seq - s->last_udp;
+        if (s->have_seq && (delta == 0 || delta >= 0x80000000u)) {
+            s->bad_udp++;
+            continue;
+        }
+        if (s->have_seq && delta > 1) {
+            s->lost += delta - 1;
+            fprintf(stderr, "[udp] lost=%u total=%lu\n", delta - 1, s->lost);
+        }
+        s->last_udp = seq;
+        s->have_seq = 1;
+        s->have_sample = 1;
+        s->last_telem = now_ms();
+        s->last_flags = p[33];
+        sample_t sample = {.seq = seq};
+        memcpy(sample.data, p, 52);
+        if (s->ring_count == RING_CAP) {
+            s->ring_head = (s->ring_head + 1) % RING_CAP;
+            s->ring_count--;
+        }
+        s->ring[(s->ring_head + s->ring_count) % RING_CAP] = sample;
+        s->ring_count++;
+        storage_enqueue(&s->storage, &sample);
+        for (int i = 0; i < CLIENT_MAX; i++) {
+            client_t *c = &s->clients[i];
+            if (c->fd >= 0 && c->role == 2 && c->subscribed &&
+                (!c->rate || !c->last_push ||
+                 s->last_telem - c->last_push >= 1000u / (unsigned)c->rate)) {
+                enqueue(s, c, TELEMETRY_PUSH, seq, p, 52);
+                c->last_push = s->last_telem;
             }
-        } else {
-            close(client_fd);
+        }
+        int low = get_u16(p + 30) < s->cfg.batt_mv;
+        if (low && !s->low)
+            event_users(s, 3, "LOW_BATTERY");
+        s->low = low;
+        if (p[33] & 4) {
+            if (!s->rtl_requested)
+                event_users(s, 4, "RTL_ACTIVE");
+            s->rtl_requested = 1;
+        }
+        if (!(p[33] & 1)) {
+            s->have_home = 0;
+            s->rtl_requested = 0;
+        } else if (!s->have_home && (p[33] & 2)) {
+            s->home_lat = (int32_t)get_u32(p + 8);
+            s->home_lon = (int32_t)get_u32(p + 12);
+            s->have_home = 1;
+        }
+        double lat = (double)(int32_t)get_u32(p + 8) / 1e7,
+               lon = (double)(int32_t)get_u32(p + 12) / 1e7;
+        double dx = (lat - (double)s->home_lat / 1e7) * 111320.0,
+               dy = (lon - (double)s->home_lon / 1e7) * 111320.0 * cos(lat * 0.0174532925199433);
+        if ((p[33] & 1) && !s->rtl_requested &&
+            (low || (s->have_home && hypot(dx, dy) > s->cfg.radius_m))) {
+            if (!forward_command(s, -1, CMD_RTL, 0, NULL, 0)) {
+                s->rtl_requested = 1;
+                event_users(s, 4, low ? "RTL_LOW_BATTERY" : "RTL_GEOFENCE");
+            }
         }
     }
 }
-
-// Dừng máy chủ
-void tcp_server_stop(TcpServer *server) {
-    if (!server) return;
-    server->running = false;
-
-    if (server->tcp_listen_fd >= 0) {
-        close(server->tcp_listen_fd);
-        server->tcp_listen_fd = -1;
+/** @brief Apply monotonic deadlines and return milliseconds to the next timer. */
+static uint64_t timers(server_t *s) {
+    uint64_t now = now_ms(), next = now + 1000;
+    for (int i = 0; i < CLIENT_MAX; i++) {
+        client_t *c = &s->clients[i];
+        if (c->fd < 0 || c->dead)
+            continue;
+        if (!c->role) {
+            uint64_t deadline = c->accepted + (uint64_t)s->cfg.auth_ms;
+            if (now >= deadline)
+                c->dead = 1;
+            else if (deadline < next)
+                next = deadline;
+            continue;
+        }
+        uint64_t expiry = c->last_pong + (uint64_t)s->cfg.timeout_ms;
+        if (now >= expiry) {
+            fprintf(stderr, "[heartbeat] timeout %s\n", c->id);
+            c->dead = 1;
+            continue;
+        }
+        if (expiry < next)
+            next = expiry;
+        if (now >= c->next_ping) {
+            c->ping_seq = ++s->next_seq;
+            enqueue(s, c, PING, c->ping_seq, NULL, 0);
+            c->next_ping = now + (uint64_t)s->cfg.ping_ms;
+        }
+        if (c->next_ping < next)
+            next = c->next_ping;
     }
-    if (server->udp_fd >= 0) {
-        close(server->udp_fd);
-        server->udp_fd = -1;
+    for (int i = 0; i < PENDING_MAX; i++)
+        if (s->pending[i].used) {
+            if (now >= s->pending[i].expires)
+                ack_user(s, &s->pending[i], NULL, ERR_BUSY);
+            else if (s->pending[i].expires < next)
+                next = s->pending[i].expires;
+        }
+    if (s->uav >= 0 && s->have_sample && now - s->last_telem >= (uint64_t)s->cfg.timeout_ms) {
+        s->have_sample = 0;
+        event_users(s, 5, "TELEMETRY_STALE");
     }
-
-    pthread_join(server->udp_thread, NULL);
-    pthread_mutex_destroy(&server->lock);
-    printf("[SERVER] Đã dừng máy chủ.\n");
+    return next > now ? next - now : 0;
+}
+static int bind_socket(int type, int port) {
+    int fd = socket(AF_INET, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    int one = 1;
+    if (type == SOCK_STREAM && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one))) {
+        close(fd);
+        return -1;
+    }
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_port = htons((uint16_t)port),
+                               .sin_addr = {.s_addr = INADDR_ANY}};
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
+        (type == SOCK_STREAM && listen(fd, 128))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+/** @brief Own all network state in one thread; drain and join storage on shutdown. */
+int server_run(const char *path) {
+    server_t *s = calloc(1, sizeof(*s));
+    if (!s)
+        return 1;
+    s->ep = s->listen_fd = s->udp_fd = s->uav = -1;
+    int result = 1, storage_started = 0;
+    for (int i = 0; i < CLIENT_MAX; i++)
+        s->clients[i].fd = -1;
+    if (config_load(path, &s->cfg) ||
+        accounts_load(s->cfg.accounts, s->accounts, &s->account_count)) {
+        fprintf(stderr, "Invalid config/accounts: %s (paths relative to working directory)\n",
+                path);
+        goto cleanup;
+    }
+    if (storage_start(&s->storage, s->cfg.log)) {
+        perror("storage");
+        goto cleanup;
+    }
+    storage_started = 1;
+    s->listen_fd = bind_socket(SOCK_STREAM, s->cfg.tcp_port);
+    s->udp_fd = bind_socket(SOCK_DGRAM, s->cfg.udp_port);
+    s->ep = epoll_create1(EPOLL_CLOEXEC);
+    if (s->listen_fd < 0 || s->udp_fd < 0 || s->ep < 0) {
+        perror("server sockets");
+        goto cleanup;
+    }
+    struct epoll_event ev = {.events = EPOLLIN};
+    ev.data.fd = s->listen_fd;
+    if (epoll_ctl(s->ep, EPOLL_CTL_ADD, s->listen_fd, &ev))
+        goto cleanup;
+    ev.data.fd = s->udp_fd;
+    if (epoll_ctl(s->ep, EPOLL_CTL_ADD, s->udp_fd, &ev))
+        goto cleanup;
+    fprintf(stderr, "[server] TCP=%d UDP=%d epoll + storage thread\n", s->cfg.tcp_port,
+            s->cfg.udp_port);
+    result = 0;
+    while (!server_stop_requested) {
+        if (server_reload_requested) {
+            server_reload_requested = 0;
+            config_t cfg;
+            if (config_load(path, &cfg))
+                fprintf(stderr, "[reload] rejected invalid configuration\n");
+            else {
+                if (cfg.tcp_port != s->cfg.tcp_port || cfg.udp_port != s->cfg.udp_port ||
+                    strcmp(cfg.log, s->cfg.log) || strcmp(cfg.accounts, s->cfg.accounts))
+                    fprintf(stderr, "[reload] ports/log/accounts require restart; timer/safety "
+                                    "settings reloaded\n");
+                s->cfg.ping_ms = cfg.ping_ms;
+                s->cfg.timeout_ms = cfg.timeout_ms;
+                s->cfg.auth_ms = cfg.auth_ms;
+                s->cfg.command_ms = cfg.command_ms;
+                s->cfg.batt_mv = cfg.batt_mv;
+                s->cfg.radius_m = cfg.radius_m;
+            }
+        }
+        uint64_t delay = timers(s);
+        /* Defer frees until after each event batch, avoiding stale events on fd reuse. */
+        for (int i = 0; i < CLIENT_MAX; i++)
+            if (s->clients[i].fd >= 0 && s->clients[i].dead)
+                disconnect_client(s, i);
+        struct epoll_event events[64];
+        int n = epoll_wait(s->ep, events, 64, (int)delay);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("epoll_wait");
+            result = 1;
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            int fd = events[i].data.fd;
+            if (fd == s->listen_fd) {
+                accept_clients(s);
+                continue;
+            }
+            if (fd == s->udp_fd) {
+                receive_udp(s);
+                continue;
+            }
+            for (int j = 0; j < CLIENT_MAX; j++) {
+                client_t *c = &s->clients[j];
+                if (c->fd != fd || c->dead)
+                    continue;
+                if (events[i].events & EPOLLIN)
+                    read_client(s, c);
+                if (!c->dead && (events[i].events & EPOLLOUT))
+                    write_client(s, c);
+                if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))
+                    c->dead = 1;
+                break;
+            }
+        }
+        for (int i = 0; i < CLIENT_MAX; i++)
+            if (s->clients[i].fd >= 0 && s->clients[i].dead)
+                disconnect_client(s, i);
+    }
+cleanup:
+    for (int i = 0; i < CLIENT_MAX; i++)
+        if (s->clients[i].fd >= 0)
+            disconnect_client(s, i);
+    if (s->listen_fd >= 0)
+        close(s->listen_fd);
+    if (s->udp_fd >= 0)
+        close(s->udp_fd);
+    if (s->ep >= 0)
+        close(s->ep);
+    if (storage_started && storage_stop(&s->storage))
+        result = 1;
+    fprintf(stderr, "[server] stopped lost=%lu bad_udp=%lu\n", s->lost, s->bad_udp);
+    free(s);
+    return result;
 }
