@@ -131,9 +131,9 @@ sai payload/opcode trả ERROR và tiếp tục phục vụ client khác.
 port, tài khoản, đường dẫn log yêu cầu restart và được log rõ nếu thay đổi lúc reload.
 Đường dẫn trong config tương đối với working directory. Tài khoản demo chỉ để test.
 
-`include/protocol_defs.h`, `scripts/server_py.py`, GUI `user/` và ESP32 hiện là
-giao thức cũ 8 byte. Chúng được giữ nguyên và **không tương thích** server v1.
-Không chạy server Python cũ cùng cổng khi dùng server C mới.
+GUI `user/` và ESP32 hiện dùng giao thức cũ 8 byte, **không tương thích** server v1.
+Hai phần client đó nằm ngoài phạm vi chỉnh sửa server. Mã server giao thức cũ đã
+được bỏ để tránh chạy nhầm; server hiện tại chỉ build bằng `Makefile`.
 Các công cụ v1 ở `tools/`, kiểm thử ở `tests/`.
 
 Web HTML hiện tại được nối qua thành phần server `web_gateway.py`: HTTP API

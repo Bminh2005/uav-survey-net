@@ -94,5 +94,6 @@ Tài khoản UAV demo `uav01` / `uav-demo`. Tạo tài khoản mới bằng
 `config/server.conf` cấu hình cổng/timeout/log; SIGHUP reload timeout, các thay đổi
 cổng/tài khoản/đường dẫn log cần restart. CSV flush mỗi mẫu, xoay file ở 64 MiB.
 History TCP chỉ lấy 4096 mẫu gần nhất trong RAM. Header v1 12 byte không tương thích
-GUI Python/ESP32/server Python cũ; các phần đó không bị sửa trong phạm vi server.
+GUI Python/ESP32 cũ; hai phần client đó không bị sửa trong phạm vi server.
+Mã server Python/giao thức cũ, CMake và mẫu systemd đã được bỏ; dùng `Makefile`.
 `practice/`, binary, cache và `.venv/` được Git bỏ qua.
