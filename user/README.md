@@ -1,23 +1,21 @@
-# Ứng dụng Trạm Mặt Đất - Ground Control Station (Thành viên 3)
+# Ứng dụng Trạm Mặt Đất - Ground Control Station v1 (Thành viên 3)
 
-Thư mục này chứa mã nguồn Ứng dụng Điều khiển & Giám sát UAV (**GCS Client GUI**) viết bằng **Python + PyQt6**.
+Thư mục này chứa mã nguồn Ứng dụng Điều khiển & Giám sát UAV (**GCS Client GUI**) viết bằng **Python + PyQt6**, tương thích trực tiếp 100% với **Server C v1** (`server/docs/PROTOCOL.md`, `server/src/tcp_server.c`).
 
 ## 1. Cấu trúc Mã nguồn
 
-- `protocol.py`: Định nghĩa cấu trúc gói tin nhị phân chuẩn **Big-Endian (`>`)** theo đúng `giaothuc.pdf`:
-  - `MessageHeader` (`>HBBI`, 8 bytes, `magic = 0xBEEF`, `msg_type`, `status`, `payload_len`)
-  - `AuthReqPayload` (`0x01` - 48 bytes), `AuthResPayload` (`0x02` - 33 bytes)
-  - `TelemetryPayload` (`0x03` - 34 bytes)
-  - `WaypointItem` (16 bytes) & `CmdWaypointPayload` (`0x04` - 802 bytes, tối đa 50 điểm)
-  - `CmdActionPayload` (`0x05` - 1 byte: `1=Takeoff`, `2=Land`, `3=RTL`)
-  - Hàm đọc TCP chống dính/cắt gói: `recv_exact()` và `recv_tcp_message()`.
-- `network_worker.py`: Luồng phụ `TcpClientWorker` và `UdpTelemetryWorker` (`QThread`) xử lý kết nối TCP Port 8080 (xác thực `AUTH_REQ`/`AUTH_RES`, gửi lệnh `CMD_WAYPOINT`, `CMD_ACTION`, phản hồi `PING`/`PONG`) và nhận luồng UDP Telemetry 20Hz trên Port 8081.
-- `map_widget.py`: Màn hình Radar 2D hiển thị vị trí ước tính của UAV (đơn vị `cm`) so với trạm `HOME (0, 0)`, hỗ trợ click chọn điểm đích trực tiếp.
+- `protocol.py`: Giao thức nhị phân v1 chuẩn **Big-Endian (`>`)**, không dùng `float`:
+  - **Header 12 bytes (`>HBBII`)**: `magic=0xBEEF`, `version=1`, `msg_type`, `seq`, `payload_len` (`<= 65535`).
+  - **Xác thực Challenge-Response SHA-256**: `AUTH_CHALLENGE (0x01)` $\rightarrow$ `AUTH_REQ (0x02)` với `digest = SHA256(nonce || SHA256(salt || password))` $\rightarrow$ `AUTH_RES (0x03)`.
+  - **Lệnh điều khiển & ACK**: `CMD_TAKEOFF (0x10)`, `CMD_LAND (0x11)`, `CMD_RTL (0x12)`, `CMD_GOTO (0x13)`, `CMD_ARM (0x14)`, `CMD_WAYPOINT (0x15)`, `CMD_SET_MODE (0x16)`, `CMD_ACK (0x17)`.
+  - **Viễn trắc 52 bytes & Truy vấn**: `TELEMETRY_PUSH (0x21)`, `SUBSCRIBE (0x22)`, `UNSUBSCRIBE (0x23)`, `PING/PONG (0x30/0x31)`, `GET_STATUS/STATUS_RES (0x40/0x41)`, `GET_HISTORY/HISTORY_RES (0x42/0x43)`, `EVENT (0x50)`, `ERROR (0x7F)`.
+- `network_worker.py`: Luồng phụ `TcpClientWorker` (`QThread`) xử lý toàn bộ kết nối TCP `:8080` (xác thực, tự động `SUBSCRIBE` nhận `TELEMETRY_PUSH` 20Hz, gửi lệnh kèm `seq`, đối chiếu `CMD_ACK`, trả lời `PONG` copy `seq`, gom chunk `HISTORY_RES`, bắt sự kiện `EVENT`/`ERROR`).
+- `map_widget.py`: Màn hình Radar 2D hiển thị vị trí ước tính (cm) theo tọa độ số nguyên cố định `lat_e7` / `lon_e7`, hỗ trợ click trực tiếp để gửi `CMD_GOTO (0x13)`.
 - `main_window.py`: Giao diện chính gồm 3 khu vực:
-  1. **Khu vực 1 (Connection Panel)**: Nhập Server IP, TCP Port (8080), UDP Port (8081), `device_id`, `secret_key` (có nút Hiện/Ẩn), nút `Kết nối` / `Ngắt`.
-  2. **Khu vực 2 (Telemetry Dashboard)**: Độ cao, vận tốc, góc nghiêng Roll/Pitch/Yaw, vị trí ước tính `(X, Y)`, thanh phần trăm Pin và chế độ bay.
-  3. **Khu vực 3 (Flight Control Pad & Radar)**: 3 nút lệnh tức thời (`CMD_ACTION` `0x05`: Takeoff, Land, Auto RTL), cụm phím điều hướng D-Pad theo bước `cm` tùy chỉnh (`CMD_WAYPOINT` `0x04`) và màn hình Radar 2D.
-- `mock_server.py`: Giả lập Central Server & mô phỏng bay 20Hz để chạy thử nghiệm cục bộ.
+  1. **Kết nối Server v1**: IP, TCP Port (`8080`), User (`operator`), Pass (`user-demo`, có nút Hiện/Ẩn), Salt hex (`00112233445566778899aabbccddeeff`).
+  2. **Bảng Viễn trắc**: Chế độ bay (`0..6`), cờ trạng thái (`ARMED`, `GPS FIX`, `Sats`, `RSSI`), động học (`Alt`, `Speed`, `Yaw/Heading`, `Roll`, `Pitch`, `X/Y`) và thanh Pin (`%` + `mV`).
+  3. **Bảng Điều khiển Bay & Radar**: Nút `ARM/DISARM`, `CẤT CÁNH`, `HẠ CÁNH`, `VỀ TRẠM (RTL)`, chuyển chế độ `AUTO/HOLD/MANUAL`, nút `Trạng thái` / `Lịch sử`, cụm phím D-Pad theo bước `1~5 cm` (mặc định `1 cm`, gửi `CMD_GOTO`), Radar scale `15 cm` (`5 / 10 / 15 cm`) và Nhật ký giao thức.
+- `mock_server.py`: Giả lập Central Server v1 & UAV Simulator 20Hz (hỗ trợ chạy cục bộ trên Windows không cần WSL/Linux).
 
 ---
 
@@ -29,14 +27,18 @@ cd user
 pip install -r requirements.txt
 ```
 
-### Chạy Ứng dụng cùng Mock Server
-Mở **2 cửa sổ Terminal (PowerShell)** tại thư mục `user/`:
-
-- **Terminal 1 (Chạy Mock Server TCP 8080 & phát UDP Telemetry 20Hz cổng 8081):**
+### Cách 1: Chạy trực tiếp với Mock Server v1 trên Windows
+Mở **2 cửa sổ PowerShell** tại thư mục `user/`:
+- **Terminal 1:**
   ```powershell
   python mock_server.py
   ```
-- **Terminal 2 (Mở giao diện GCS Client GUI):**
+- **Terminal 2:**
   ```powershell
   python main.py
   ```
+  Nhấn **Kết nối** (mặc định `operator` / `user-demo`), sau đó bấm **ARM** $\rightarrow$ **CẤT CÁNH** $\rightarrow$ điều khiển bằng D-Pad hoặc click trên Radar.
+
+### Cách 2: Kết nối trực tiếp vào Server C v1 thật (`server/`)
+1. Khởi chạy Server C trên Linux/WSL (`cd server && make run`).
+2. Chạy `python main.py` trong `user/`, nhập IP của máy chạy Server C (mặc định `127.0.0.1` nếu chạy WSL trên cùng máy), giữ nguyên cổng `8080`, User `operator`, Pass `user-demo`, Salt `00112233445566778899aabbccddeeff`, rồi nhấn **Kết nối**.

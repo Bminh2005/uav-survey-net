@@ -1,128 +1,146 @@
 """
-Màn hình Radar Ước tính Vị trí UAV (2D Radar Position View - Đơn vị cm cho môi trường Wi-Fi nhỏ).
-Lưu ý kỹ thuật quan trọng về độ chính xác số thực 32-bit (`float` `>f` theo giaothuc.pdf):
-- Do kiểu `float` 32-bit (IEEE-754) chỉ có 23 bit phần định trị (mantissa), nếu lấy gốc kinh độ ở ~105.8 độ
-  thì bước nhảy nhỏ nhất (ULP) của `float` 32-bit là 2^-17 độ (~79.1 cm), gây sai lệch vị trí khi di chuyển 50 cm!
-- Vì vậy hệ tọa độ cục bộ trong phòng/sân nhỏ đặt gốc Trạm HOME tại `(0.0, 0.0)` để `float` 32-bit đạt độ chính xác
-  tới từng milimet (0.01 cm), đảm bảo vị trí Đích trên UI và vị trí UAV nhận về từ UDP khớp nhau tuyệt đối 100%.
+Màn hình Radar Ước tính Vị trí UAV (2D Radar Position View - Giao thức v1 Fixed-Point).
+Sử dụng tọa độ số nguyên 32-bit `lat_e7` / `lon_e7` (độ * 10^7, 1 đơn vị e7 ≈ 1.1132 cm)
+khớp 100% với Server C v1 (`server/docs/PROTOCOL.md` & `server/web_gateway.py`):
+- Không còn sai số làm tròn `float` 32-bit dù gốc HOME ở `(0, 0)` hay tọa độ GPS thực tế.
+- Hiển thị các vòng tròn cự ly theo cm (mặc định 100 / 200 / 300 cm, tự mở rộng khi bay xa).
+- Cho phép click trực tiếp lên Radar để gửi lệnh `CMD_GOTO (0x13)` tới điểm đó.
 """
 
 from __future__ import annotations
 
 import math
-import struct
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import QPointF, Qt, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
-from protocol import WaypointItem
+from protocol import FlightMode, TelemetryFlags, WaypointItem
 
-# Đặt gốc tọa độ cục bộ HOME tại (0.0, 0.0) để tránh sai số làm tròn 32-bit float (~79cm ở kinh độ 105)
-HOME_LAT: float = 0.0
-HOME_LON: float = 0.0
-METERS_PER_DEG_LAT: float = 100_000.0  # 1 độ cục bộ = 100,000 m => 1 cm = 1e-7 độ (chính xác tuyệt đối ở float32)
-METERS_PER_DEG_LON: float = 100_000.0
+# Tỷ lệ quy đổi chuẩn theo server/web_gateway.py: 1 độ ≈ 11,132,000 cm => 1 đơn vị e7 = 1.1132 cm
+CM_PER_DEG_LAT: float = 11_132_000.0
+CM_PER_E7_LAT: float = CM_PER_DEG_LAT / 1e7  # 1.1132 cm / e7
 
 
-def round_float32(val: float) -> float:
-    """Chuẩn hóa số thực về đúng giá trị IEEE-754 32-bit float (`>f`) trên đường truyền."""
-    return struct.unpack(">f", struct.pack(">f", float(val)))[0]
+def _cos_lat_from_e7(home_lat_e7: int) -> float:
+    return max(0.01, math.cos(math.radians(home_lat_e7 / 1e7)))
 
 
-def gps_to_Lock_meters(lat: float, lon: float) -> Tuple[float, float]:
-    """Đổi tọa độ sang khoảng cách mét ước tính (Đông-Tây X, Bắc-Nam Y) so với HOME."""
-    dx_east = (lon - HOME_LON) * METERS_PER_DEG_LON
-    dy_north = (lat - HOME_LAT) * METERS_PER_DEG_LAT
-    return dx_east, dy_north
+def e7_to_cm(
+    lat_e7: int,
+    lon_e7: int,
+    home_lat_e7: int = 0,
+    home_lon_e7: int = 0,
+) -> Tuple[float, float]:
+    """Đổi tọa độ fixed-point (lat_e7, lon_e7) sang khoảng cách cm (X Đông-Tây, Y Bắc-Nam) so với HOME."""
+    cos_lat = _cos_lat_from_e7(home_lat_e7)
+    dx_cm = (lon_e7 - home_lon_e7) * CM_PER_E7_LAT * cos_lat
+    dy_cm = (lat_e7 - home_lat_e7) * CM_PER_E7_LAT
+    return dx_cm, dy_cm
 
 
-def gps_to_cm(lat: float, lon: float) -> Tuple[float, float]:
-    """Đổi tọa độ sang khoảng cách centimet (cm) ước tính (X, Y) so với HOME."""
-    dx_m, dy_m = gps_to_Lock_meters(lat, lon)
-    return dx_m * 100.0, dy_m * 100.0
-
-
-def meters_to_gps(dx_east: float, dy_north: float) -> Tuple[float, float]:
-    """Đổi khoảng cách mét ước tính (X, Y) so với HOME sang tọa độ (Lat, Lon) chuẩn float32."""
-    lat = round_float32(HOME_LAT + (dy_north / METERS_PER_DEG_LAT))
-    lon = round_float32(HOME_LON + (dx_east / METERS_PER_DEG_LON))
-    return lat, lon
-
-
-def cm_to_gps(dx_east_cm: float, dy_north_cm: float) -> Tuple[float, float]:
-    """Đổi khoảng cách centimet (cm) ước tính (X, Y) so với HOME sang tọa độ (Lat, Lon) chuẩn float32."""
-    return meters_to_gps(dx_east_cm / 100.0, dy_north_cm / 100.0)
+def cm_to_e7(
+    dx_east_cm: float,
+    dy_north_cm: float,
+    home_lat_e7: int = 0,
+    home_lon_e7: int = 0,
+) -> Tuple[int, int]:
+    """Đổi khoảng cách cm (X, Y) so với HOME sang tọa độ số nguyên (lat_e7, lon_e7)."""
+    cos_lat = _cos_lat_from_e7(home_lat_e7)
+    lat_e7 = home_lat_e7 + int(round(dy_north_cm / CM_PER_E7_LAT))
+    lon_e7 = home_lon_e7 + int(round(dx_east_cm / (CM_PER_E7_LAT * cos_lat)))
+    lat_e7 = max(-900_000_000, min(900_000_000, lat_e7))
+    lon_e7 = max(-1_800_000_000, min(1_800_000_000, lon_e7))
+    return lat_e7, lon_e7
 
 
 class TacticalCanvasMap(QWidget):
-    """Màn hình Radar 2D hiển thị vị trí ước tính của UAV (đơn vị cm) so với Trạm gốc (HOME)."""
+    """Màn hình Radar 2D hiển thị vị trí UAV (đơn vị cm) so với Trạm gốc HOME."""
 
-    coordinate_clicked = pyqtSignal(float, float)
+    coordinate_clicked = pyqtSignal(int, int)  # (lat_e7, lon_e7)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setMinimumSize(420, 360)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
-        self.uav_lat: float = HOME_LAT
-        self.uav_lon: float = HOME_LON
-        self.uav_alt: float = 0.0
-        self.uav_yaw: float = 0.0
-        self.uav_mode: int = 0
+        self.home_lat_e7: int = 0
+        self.home_lon_e7: int = 0
+        self._home_locked: bool = False
 
-        # Phạm vi bán kính hiển thị của Radar (cm) - Mặc định 300 cm (3 mét)
-        self.radar_range_cm: float = 300.0
+        self.uav_lat_e7: int = 0
+        self.uav_lon_e7: int = 0
+        self.uav_alt_cm: int = 0
+        self.uav_mode: int = int(FlightMode.DISARMED)
+        self.uav_flags: int = 0
+
+        # Bán kính hiển thị mặc định 15 cm (vòng 5 / 10 / 15 cm), tự mở rộng khi UAV bay xa hơn
+        self.radar_range_cm: float = 15.0
+        self.target_point: Optional[Tuple[int, int]] = None  # Điểm đích CMD_GOTO (lat_e7, lon_e7)
         self.waypoints: List[WaypointItem] = []
-        self.trail: List[Tuple[float, float]] = [(HOME_LAT, HOME_LON)]
+        self.trail: List[Tuple[int, int]] = [(0, 0)]
+
+    def reset_home(self, home_lat_e7: int = 0, home_lon_e7: int = 0) -> None:
+        self.home_lat_e7 = home_lat_e7
+        self.home_lon_e7 = home_lon_e7
+        self._home_locked = False
+        self.trail = [(home_lat_e7, home_lon_e7)]
+        self.update()
 
     def _cm_to_screen(self, dx_cm: float, dy_cm: float) -> QPointF:
         cx = self.width() / 2.0
         cy = self.height() / 2.0
         radius_px = min(self.width(), self.height()) * 0.40
-        scale = radius_px / max(self.radar_range_cm, 50.0)
+        scale = radius_px / max(self.radar_range_cm, 5.0)
         return QPointF(cx + dx_cm * scale, cy - dy_cm * scale)
 
-    def _gps_to_screen(self, lat: float, lon: float) -> QPointF:
-        dx_cm, dy_cm = gps_to_cm(lat, lon)
+    def _e7_to_screen(self, lat_e7: int, lon_e7: int) -> QPointF:
+        dx_cm, dy_cm = e7_to_cm(lat_e7, lon_e7, self.home_lat_e7, self.home_lon_e7)
         return self._cm_to_screen(dx_cm, dy_cm)
 
-    def _screen_to_gps(self, sx: float, sy: float) -> Tuple[float, float]:
+    def _screen_to_e7(self, sx: float, sy: float) -> Tuple[int, int]:
         cx = self.width() / 2.0
         cy = self.height() / 2.0
         radius_px = min(self.width(), self.height()) * 0.40
-        scale = radius_px / max(self.radar_range_cm, 50.0)
+        scale = radius_px / max(self.radar_range_cm, 5.0)
         dx_cm = (sx - cx) / scale
         dy_cm = (cy - sy) / scale
-        return cm_to_gps(dx_cm, dy_cm)
+        return cm_to_e7(dx_cm, dy_cm, self.home_lat_e7, self.home_lon_e7)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position()
-            lat, lon = self._screen_to_gps(pos.x(), pos.y())
-            self.coordinate_clicked.emit(lat, lon)
+            lat_e7, lon_e7 = self._screen_to_e7(pos.x(), pos.y())
+            self.coordinate_clicked.emit(lat_e7, lon_e7)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Nền Radar tối
         painter.fillRect(self.rect(), QColor("#090d16"))
 
         cx = self.width() / 2.0
         cy = self.height() / 2.0
         radius_px = min(self.width(), self.height()) * 0.40
 
-        # Tự động mở rộng phạm vi Radar nếu UAV hoặc điểm đích nằm xa hơn 300 cm
-        uav_dx_cm, uav_dy_cm = gps_to_cm(self.uav_lat, self.uav_lon)
+        uav_dx_cm, uav_dy_cm = e7_to_cm(
+            self.uav_lat_e7, self.uav_lon_e7, self.home_lat_e7, self.home_lon_e7
+        )
         max_dist_cm = math.hypot(uav_dx_cm, uav_dy_cm)
-        for wp in self.waypoints:
-            wx, wy = gps_to_cm(wp.latitude, wp.longitude)
-            max_dist_cm = max(max_dist_cm, math.hypot(wx, wy))
-        self.radar_range_cm = max(300.0, math.ceil((max_dist_cm + 50.0) / 150.0) * 150.0)
 
-        # Vẽ 3 vòng tròn cự ly Radar (theo cm)
+        if self.target_point is not None:
+            tx, ty = e7_to_cm(
+                self.target_point[0], self.target_point[1], self.home_lat_e7, self.home_lon_e7
+            )
+            max_dist_cm = max(max_dist_cm, math.hypot(tx, ty))
+        for wp in self.waypoints:
+            wx, wy = e7_to_cm(wp.lat_e7, wp.lon_e7, self.home_lat_e7, self.home_lon_e7)
+            max_dist_cm = max(max_dist_cm, math.hypot(wx, wy))
+
+        self.radar_range_cm = max(15.0, math.ceil((max_dist_cm + 3.0) / 15.0) * 15.0)
+
+        # Vẽ 3 vòng tròn cự ly Radar
         ring_pen = QPen(QColor("#1e293b"), 1, Qt.PenStyle.SolidLine)
         painter.setPen(ring_pen)
         painter.setFont(QFont("Consolas", 8))
@@ -146,7 +164,7 @@ class TacticalCanvasMap(QWidget):
         painter.drawText(QPointF(cx + radius_px + 20, cy + 4), "PHẢI (Đông)")
         painter.drawText(QPointF(cx - radius_px - 75, cy + 4), "TRÁI (Tây)")
 
-        # Vẽ điểm Trạm gốc HOME [H] ở chính giữa
+        # Vẽ Trạm gốc HOME [H]
         painter.setPen(QPen(QColor("#94a3b8"), 2))
         painter.setBrush(QBrush(QColor("#334155")))
         painter.drawRect(int(cx - 6), int(cy - 6), 12, 12)
@@ -154,84 +172,66 @@ class TacticalCanvasMap(QWidget):
         painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         painter.drawText(QPointF(cx + 10, cy + 14), "HOME (0, 0)")
 
-        # Vẽ vệt di chuyển của UAV (Trail)
+        # Vẽ vệt di chuyển thực tế của UAV (Trail)
         if len(self.trail) > 1:
-            trail_pen = QPen(QColor("#16a34a"), 2)
-            painter.setPen(trail_pen)
+            painter.setPen(QPen(QColor("#16a34a"), 2))
             for i in range(len(self.trail) - 1):
-                p1 = self._gps_to_screen(self.trail[i][0], self.trail[i][1])
-                p2 = self._gps_to_screen(self.trail[i + 1][0], self.trail[i + 1][1])
+                p1 = self._e7_to_screen(self.trail[i][0], self.trail[i][1])
+                p2 = self._e7_to_screen(self.trail[i + 1][0], self.trail[i + 1][1])
                 painter.drawLine(p1, p2)
 
-        uav_pt = self._gps_to_screen(self.uav_lat, self.uav_lon)
+        uav_pt = self._e7_to_screen(self.uav_lat_e7, self.uav_lon_e7)
 
-        # Vẽ đường nối từ UAV tới Điểm đích (Target Waypoint)
+        # Vẽ điểm đích CMD_GOTO (nếu UAV chưa tới nơi)
+        if self.target_point is not None:
+            t_lat_e7, t_lon_e7 = self.target_point
+            tx_cm, ty_cm = e7_to_cm(t_lat_e7, t_lon_e7, self.home_lat_e7, self.home_lon_e7)
+            if math.hypot(tx_cm - uav_dx_cm, ty_cm - uav_dy_cm) > 0.6:
+                t_pt = self._e7_to_screen(t_lat_e7, t_lon_e7)
+                painter.setPen(QPen(QColor("#38bdf8"), 2, Qt.PenStyle.DashLine))
+                painter.drawLine(uav_pt, t_pt)
+                painter.setPen(QPen(QColor("#e0f2fe"), 2))
+                painter.setBrush(QBrush(QColor("#0284c7")))
+                painter.drawEllipse(t_pt, 5, 5)
+                painter.setPen(QColor("#38bdf8"))
+                painter.drawText(QPointF(t_pt.x() + 9, t_pt.y() - 8), f"Đích ({tx_cm:+.0f}cm, {ty_cm:+.0f}cm)")
+
+        # Vẽ danh sách Waypoints (nếu có)
         if self.waypoints:
-            first_wp_pt = self._gps_to_screen(self.waypoints[0].latitude, self.waypoints[0].longitude)
-            dash_pen = QPen(QColor("#38bdf8"), 2, Qt.PenStyle.DashLine)
-            painter.setPen(dash_pen)
-            painter.drawLine(uav_pt, first_wp_pt)
-
+            first_pt = self._e7_to_screen(self.waypoints[0].lat_e7, self.waypoints[0].lon_e7)
+            painter.setPen(QPen(QColor("#38bdf8"), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(uav_pt, first_pt)
             for i in range(len(self.waypoints) - 1):
-                p1 = self._gps_to_screen(self.waypoints[i].latitude, self.waypoints[i].longitude)
-                p2 = self._gps_to_screen(self.waypoints[i + 1].latitude, self.waypoints[i + 1].longitude)
+                p1 = self._e7_to_screen(self.waypoints[i].lat_e7, self.waypoints[i].lon_e7)
+                p2 = self._e7_to_screen(self.waypoints[i + 1].lat_e7, self.waypoints[i + 1].lon_e7)
                 painter.drawLine(p1, p2)
-
             for idx, wp in enumerate(self.waypoints):
-                pt = self._gps_to_screen(wp.latitude, wp.longitude)
-                wp_dx_cm, wp_dy_cm = gps_to_cm(wp.latitude, wp.longitude)
-                dist_to_uav_cm = math.hypot(wp_dx_cm - uav_dx_cm, wp_dy_cm - uav_dy_cm)
+                pt = self._e7_to_screen(wp.lat_e7, wp.lon_e7)
+                painter.setPen(QPen(QColor("#e0f2fe"), 2))
+                painter.setBrush(QBrush(QColor("#0284c7")))
+                painter.drawEllipse(pt, 5, 5)
+                painter.setPen(QColor("#38bdf8"))
+                painter.drawText(QPointF(pt.x() + 9, pt.y() - 8), f"WP#{idx + 1}")
 
-                # Chỉ vẽ chấm Đích và chữ "Đích" khi UAV chưa tới nơi (cách đích > 1.5 cm)
-                # để khi tới nơi không bị 2 hình đè lệch nhau gây hiểu lầm
-                if dist_to_uav_cm > 1.5 or len(self.waypoints) > 1:
-                    painter.setPen(QPen(QColor("#e0f2fe"), 2))
-                    painter.setBrush(QBrush(QColor("#0284c7")))
-                    painter.drawEllipse(pt, 5, 5)
-                    painter.setPen(QColor("#38bdf8"))
-                    label = (
-                        f"Đích ({wp_dx_cm:+.0f}cm, {wp_dy_cm:+.0f}cm)"
-                        if len(self.waypoints) == 1
-                        else f"WP#{idx + 1}"
-                    )
-                    painter.drawText(QPointF(pt.x() + 9, pt.y() - 8), label)
-
-        # Vẽ UAV: Chấm tròn đồng tâm đúng tại tọa độ uav_pt (không vẽ vạch thừa phía trước)
-        uav_color = QColor("#eab308") if self.uav_mode == 2 else QColor("#22c55e")
+        # Vẽ chấm tròn UAV đồng tâm (vàng khi RTL_ACTIVE hoặc mode == RTL)
+        is_rtl = bool(self.uav_flags & TelemetryFlags.RTL_ACTIVE) or self.uav_mode == int(FlightMode.RTL)
+        uav_color = QColor("#eab308") if is_rtl else QColor("#22c55e")
         painter.setPen(QPen(QColor("#ffffff"), 2))
         painter.setBrush(QBrush(uav_color))
         painter.drawEllipse(uav_pt, 7, 7)
 
-        alt_cm = self.uav_alt * 100.0
         painter.setPen(uav_color)
         painter.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
         painter.drawText(
             QPointF(uav_pt.x() + 12, uav_pt.y() + 5),
-            f"UAV ({uav_dx_cm:+.0f}cm, {uav_dy_cm:+.0f}cm | Cao {alt_cm:.0f}cm)",
-        )
-
-        # Thanh thông tin ngắn gọn ở góc trên bên trái
-        dist_cm = math.hypot(uav_dx_cm, uav_dy_cm)
-        painter.setPen(QColor("#94a3b8"))
-        painter.setFont(QFont("Segoe UI", 9))
-        painter.drawText(
-            12,
-            20,
-            f"Vị trí ước tính: Ngang (X) {uav_dx_cm:+.0f} cm | Dọc (Y) {uav_dy_cm:+.0f} cm "
-            f"| Cách HOME: {dist_cm:.0f} cm",
-        )
-        painter.setPen(QColor("#64748b"))
-        painter.drawText(
-            12,
-            38,
-            "Mẹo: Bấm phím hướng bên trái HOẶC click chuột trực tiếp lên Radar để bay tới điểm đó.",
+            f"UAV ({uav_dx_cm:+.0f}cm, {uav_dy_cm:+.0f}cm | Cao {self.uav_alt_cm}cm)",
         )
 
 
 class MapPanelWidget(QWidget):
     """Khung chứa Màn hình Radar Ước tính Vị trí UAV."""
 
-    coordinate_selected = pyqtSignal(float, float)
+    coordinate_selected = pyqtSignal(int, int)  # (lat_e7, lon_e7)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -241,29 +241,49 @@ class MapPanelWidget(QWidget):
         self.canvas_map.coordinate_clicked.connect(self.coordinate_selected.emit)
         layout.addWidget(self.canvas_map)
 
+    @property
+    def home_lat_e7(self) -> int:
+        return self.canvas_map.home_lat_e7
+
+    @property
+    def home_lon_e7(self) -> int:
+        return self.canvas_map.home_lon_e7
+
+    def set_target_point(self, target: Optional[Tuple[int, int]]) -> None:
+        self.canvas_map.target_point = target
+        self.canvas_map.update()
+
     def set_waypoints(self, waypoints: List[WaypointItem]) -> None:
         self.canvas_map.waypoints = list(waypoints)
         self.canvas_map.update()
 
     def update_uav_position(
         self,
-        lat: float,
-        lon: float,
+        lat_e7: int,
+        lon_e7: int,
         flight_mode: int = 0,
-        alt: float = 0.0,
-        yaw: float = 0.0,
+        alt_cm: int = 0,
+        flags: int = 0,
     ) -> None:
-        self.canvas_map.uav_lat = lat
-        self.canvas_map.uav_lon = lon
+        # Tự động chốt gốc HOME nếu nhận được mẫu GPS đầu tiên tại tọa độ thực tế ngoài (0, 0)
+        if not self.canvas_map._home_locked:
+            if (flags & TelemetryFlags.GPS_FIX) and (lat_e7 != 0 or lon_e7 != 0):
+                self.canvas_map.home_lat_e7 = lat_e7
+                self.canvas_map.home_lon_e7 = lon_e7
+                self.canvas_map.trail = [(lat_e7, lon_e7)]
+            self.canvas_map._home_locked = True
+
+        self.canvas_map.uav_lat_e7 = lat_e7
+        self.canvas_map.uav_lon_e7 = lon_e7
         self.canvas_map.uav_mode = flight_mode
-        self.canvas_map.uav_alt = alt
-        self.canvas_map.uav_yaw = yaw
-        if not self.canvas_map.trail or self.canvas_map.trail[-1] != (lat, lon):
-            self.canvas_map.trail.append((lat, lon))
+        self.canvas_map.uav_alt_cm = alt_cm
+        self.canvas_map.uav_flags = flags
+        if not self.canvas_map.trail or self.canvas_map.trail[-1] != (lat_e7, lon_e7):
+            self.canvas_map.trail.append((lat_e7, lon_e7))
             if len(self.canvas_map.trail) > 400:
                 self.canvas_map.trail.pop(0)
         self.canvas_map.update()
 
     def clear_trail(self) -> None:
-        self.canvas_map.trail = [(self.canvas_map.uav_lat, self.canvas_map.uav_lon)]
+        self.canvas_map.trail = [(self.canvas_map.uav_lat_e7, self.canvas_map.uav_lon_e7)]
         self.canvas_map.update()

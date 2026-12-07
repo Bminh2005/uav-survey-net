@@ -1,21 +1,28 @@
 """
 Giao diện chính (MainWindow) của Ứng dụng Trạm Mặt Đất - Ground Control Station (Thành viên 3).
-Đã khắc phục triệt để:
-1. Ô nhập TCP Port, UDP Port và Bước di chuyển (cm) dùng `NumericLineEdit` (kế thừa `QLineEdit`) thay cho `QSpinBox`
-   để người dùng thoải mái bôi đen, xóa trắng (Backspace) và gõ số tự do không bị khóa phím.
-2. Đồng bộ tọa độ Đích và Vị trí UAV theo chuẩn `float` 32-bit (`round_float32`) quanh gốc `HOME (0, 0)`,
-   loại bỏ hoàn toàn hiện tượng lệch vị trí khi di chuyển Trái/Phải (50 cm).
+Tương thích trực tiếp 100% với Server C v1 (`server/docs/PROTOCOL.md`, `server/src/tcp_server.c`):
+- Khu vực 1: Kết nối TCP v1 (IP, Port 8080, ID, Password + Hiện/Ẩn, Salt hex).
+- Khu vực 2: Telemetry Dashboard 20Hz (qua TCP TELEMETRY_PUSH) gồm:
+    + Chế độ bay (0..6), cờ trạng thái (ARMED, GPS FIX, SAFE RTL, LOW BATT), Satellites, RSSI.
+    + Thông số động học: Độ cao (cm), Vận tốc (cm/s), Yaw/Heading, Roll, Pitch, Vị trí X/Y (cm).
+    + 5 cảm biến môi trường: Nhiệt độ (°C), Độ ẩm (%), Áp suất (hPa), PM2.5 (µg/m³), Gió (cm/s).
+    + Pin (mV + % ước lượng).
+- Khu vực 3: Flight Control Pad & Radar 2D:
+    + Nút FSM: ARM/DISARM (0x14), CẤT CÁNH (0x10), HẠ CÁNH (0x11), VỀ TRẠM RTL (0x12).
+    + Chuyển chế độ bay: AUTO / HOLD / MANUAL (0x16), Truy vấn GET_STATUS (0x40) & GET_HISTORY (0x42).
+    + Cụm phím điều hướng D-Pad (theo bước cm tùy chỉnh) & click Radar -> gửi CMD_GOTO (0x13).
+    + Nhật ký giao thức hiển thị rõ CMD_ACK, EVENT và ERROR.
 """
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 from typing import List, Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QIntValidator
 from PyQt6.QtWidgets import (
-    QDoubleSpinBox,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -30,21 +37,20 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from map_widget import (
-    HOME_LAT,
-    HOME_LON,
-    METERS_PER_DEG_LAT,
-    METERS_PER_DEG_LON,
-    MapPanelWidget,
-    cm_to_gps,
-    gps_to_cm,
-    round_float32,
-)
-from network_worker import TcpClientWorker, UdpTelemetryWorker
+from map_widget import MapPanelWidget, cm_to_e7, e7_to_cm
+from network_worker import TcpClientWorker
 from protocol import (
+    DEFAULT_SALT_HEX,
     MAX_WAYPOINTS,
-    ActionType,
+    CmdAckPayload,
+    ErrorCode,
+    ErrorPayload,
+    EventCode,
+    EventPayload,
     FlightMode,
+    OpCode,
+    SetModeValue,
+    StatusResPayload,
     TelemetryPayload,
     WaypointItem,
 )
@@ -52,9 +58,8 @@ from protocol import (
 
 class NumericLineEdit(QLineEdit):
     """
-    Ô nhập số nguyên dựa trên QLineEdit giúp người dùng tự do click, xóa trắng (Backspace)
-    và gõ số mới mượt mà như ô nhập văn bản bình thường, đồng thời vẫn cung cấp `.value()`
-    và `.setValue()` tương thích với QSpinBox.
+    Ô nhập số nguyên dựa trên QLineEdit giúp người dùng tự do bôi đen, xóa trắng (Backspace)
+    và gõ số mới mượt mà, đồng thời cung cấp `.value()` / `.setValue()`.
     """
 
     valueChanged = pyqtSignal(int)
@@ -105,21 +110,21 @@ QGroupBox::title {
     left: 10px;
     padding: 0 6px;
 }
-QLineEdit, QDoubleSpinBox {
+QLineEdit {
     background-color: #1e293b;
     border: 1px solid #334155;
     border-radius: 4px;
     padding: 4px 8px;
     color: #f8fafc;
 }
-QLineEdit:focus, QDoubleSpinBox:focus {
+QLineEdit:focus {
     border: 1px solid #38bdf8;
 }
 QPushButton {
     background-color: #1e293b;
     border: 1px solid #475569;
     border-radius: 5px;
-    padding: 6px 12px;
+    padding: 5px 10px;
     font-weight: 600;
     color: #f1f5f9;
 }
@@ -153,45 +158,28 @@ QProgressBar {
 
 
 class MainWindow(QMainWindow):
-    """Cửa sổ chính Ground Control Station (GCS Client - Thành viên 3)."""
+    """Cửa sổ chính Ground Control Station (GCS Client v1 - Thành viên 3)."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("UAV Survey NET - Trạm Điều Khiển Mặt Đất (Member 3)")
-        self.resize(1180, 750)
+        self.setWindowTitle("UAV Survey NET v1 - Trạm Điều Khiển Mặt Đất (Member 3)")
+        self.resize(1240, 800)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self.tcp_worker: Optional[TcpClientWorker] = None
-        self.udp_worker: Optional[UdpTelemetryWorker] = None
 
-        # Vị trí ước tính hiện tại của UAV (mặc định tại HOME (0, 0), độ cao bay 1.0m = 100cm)
-        self.current_lat: float = HOME_LAT
-        self.current_lon: float = HOME_LON
-        self.current_alt: float = 1.0   # 1.0m = 100cm
-        self.current_speed: float = 0.8 # 0.8 m/s = 80 cm/s
+        # Vị trí & trạng thái hiện tại của UAV (đơn vị chuẩn v1)
+        self.current_lat_e7: int = 0
+        self.current_lon_e7: int = 0
+        self.current_alt_cm: int = 10
+        self.target_alt_cm: int = 10
+        self.salt_hex: str = DEFAULT_SALT_HEX
+        self.is_uav_armed: bool = False
 
         self.waypoints: List[WaypointItem] = []
+        self.last_history: List[TelemetryPayload] = []
         self.is_authenticated: bool = False
         self.session_token: str = ""
-
-        # Các spinbox phụ trợ giữ tương thích với bộ kiểm thử tự động
-        self.wp_lat_spin = QDoubleSpinBox()
-        self.wp_lat_spin.setRange(-90.0, 90.0)
-        self.wp_lat_spin.setDecimals(6)
-        self.wp_lat_spin.setValue(HOME_LAT)
-
-        self.wp_lon_spin = QDoubleSpinBox()
-        self.wp_lon_spin.setRange(-180.0, 180.0)
-        self.wp_lon_spin.setDecimals(6)
-        self.wp_lon_spin.setValue(HOME_LON)
-
-        self.wp_alt_spin = QDoubleSpinBox()
-        self.wp_alt_spin.setRange(0.1, 500.0)
-        self.wp_alt_spin.setValue(1.5)
-
-        self.wp_speed_spin = QDoubleSpinBox()
-        self.wp_speed_spin.setRange(0.1, 50.0)
-        self.wp_speed_spin.setValue(0.8)
 
         self._init_ui()
         self._set_controls_enabled(False)
@@ -206,10 +194,10 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(10, 10, 10, 10)
         root_layout.setSpacing(8)
 
-        # 1. KHU VỰC 1: Cấu hình kết nối
+        # 1. KHU VỰC 1: Cấu hình kết nối TCP v1
         root_layout.addWidget(self._build_connection_panel())
 
-        # Phần thân chính chia 2 cột
+        # Phần thân chia 2 cột
         body_layout = QHBoxLayout()
         body_layout.setSpacing(10)
 
@@ -217,17 +205,17 @@ class MainWindow(QMainWindow):
         left_col.setSpacing(8)
         left_col.addWidget(self._build_telemetry_dashboard())
         left_col.addWidget(self._build_flight_controller_pad())
-        body_layout.addLayout(left_col, stretch=2)
+        body_layout.addLayout(left_col, stretch=5)
 
         right_col = QVBoxLayout()
         right_col.setSpacing(8)
         right_col.addWidget(self._build_radar_and_log_panel())
-        body_layout.addLayout(right_col, stretch=3)
+        body_layout.addLayout(right_col, stretch=6)
 
         root_layout.addLayout(body_layout, stretch=1)
 
     def _build_connection_panel(self) -> QGroupBox:
-        group = QGroupBox("1. KẾT NỐI TRẠM CHỦ (TCP 8080 & UDP 8081)")
+        group = QGroupBox("1. KẾT NỐI SERVER v1 (TCP 8080 - Challenge-Response SHA-256)")
         layout = QHBoxLayout(group)
         layout.setSpacing(8)
 
@@ -238,31 +226,26 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(QLabel("TCP:"))
         self.tcp_port_input = NumericLineEdit(default_val=8080, min_val=1, max_val=65535)
-        self.tcp_port_input.setFixedWidth(68)
+        self.tcp_port_input.setFixedWidth(64)
         layout.addWidget(self.tcp_port_input)
 
-        layout.addWidget(QLabel("UDP:"))
-        self.udp_port_input = NumericLineEdit(default_val=8081, min_val=1, max_val=65535)
-        self.udp_port_input.setFixedWidth(68)
-        layout.addWidget(self.udp_port_input)
-
-        layout.addWidget(QLabel("ID:"))
-        self.device_id_input = QLineEdit("USER_01")
-        self.device_id_input.setMaxLength(16)
-        self.device_id_input.setFixedWidth(85)
+        layout.addWidget(QLabel("User:"))
+        self.device_id_input = QLineEdit("operator")
+        self.device_id_input.setMaxLength(31)
+        self.device_id_input.setFixedWidth(86)
         layout.addWidget(self.device_id_input)
 
-        layout.addWidget(QLabel("Key:"))
-        self.secret_key_input = QLineEdit("secret123")
-        self.secret_key_input.setMaxLength(32)
+        layout.addWidget(QLabel("Pass:"))
+        self.secret_key_input = QLineEdit("user-demo")
+        self.secret_key_input.setMaxLength(64)
         self.secret_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.secret_key_input.setFixedWidth(95)
+        self.secret_key_input.setFixedWidth(96)
         layout.addWidget(self.secret_key_input)
 
         self.toggle_pwd_btn = QPushButton("Hiện")
         self.toggle_pwd_btn.setCheckable(True)
-        self.toggle_pwd_btn.setFixedWidth(54)
-        self.toggle_pwd_btn.setToolTip("Hiện hoặc ẩn mật khẩu Secret Key")
+        self.toggle_pwd_btn.setFixedWidth(52)
+        self.toggle_pwd_btn.setToolTip("Hiện hoặc ẩn mật khẩu")
         self.toggle_pwd_btn.toggled.connect(self._on_toggle_password)
         layout.addWidget(self.toggle_pwd_btn)
 
@@ -299,46 +282,69 @@ class MainWindow(QMainWindow):
             self.toggle_pwd_btn.setText("Hiện")
 
     def _build_telemetry_dashboard(self) -> QGroupBox:
-        group = QGroupBox("2. THÔNG SỐ BAY THỜI GIAN THỰC (TELEMETRY 20Hz)")
+        group = QGroupBox("2. THÔNG SỐ BAY THỜI GIAN THỰC (TCP TELEMETRY_PUSH 20Hz)")
         vbox = QVBoxLayout(group)
-        vbox.setSpacing(8)
+        vbox.setSpacing(6)
 
-        self.flight_mode_label = QLabel(FlightMode.IDLE.label_vi())
+        # Nhãn chế độ bay + thanh huy hiệu trạng thái
+        self.flight_mode_label = QLabel(FlightMode.DISARMED.label_vi())
         self.flight_mode_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.flight_mode_label.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
         self.flight_mode_label.setStyleSheet(
-            "padding: 8px; border-radius: 5px; background-color: #1e293b; color: #38bdf8;"
+            "padding: 7px; border-radius: 5px; background-color: #1e293b; color: #38bdf8;"
         )
         vbox.addWidget(self.flight_mode_label)
 
+        # Hàng trạng thái nhanh: ARMED, GPS FIX, Sats, RSSI
+        badge_row = QHBoxLayout()
+        badge_row.setSpacing(6)
+        badge_style = (
+            "font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; "
+            "padding: 3px 8px; border-radius: 4px; background-color: #1e293b; color: #94a3b8;"
+        )
+        self.arm_badge = QLabel("DISARMED")
+        self.arm_badge.setStyleSheet(badge_style)
+        self.gps_badge = QLabel("NO GPS")
+        self.gps_badge.setStyleSheet(badge_style)
+        self.sats_label = QLabel("Sats: 0")
+        self.sats_label.setStyleSheet(badge_style)
+        self.rssi_label = QLabel("RSSI: 0 dBm")
+        self.rssi_label.setStyleSheet(badge_style)
+
+        for w in (self.arm_badge, self.gps_badge, self.sats_label, self.rssi_label):
+            w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge_row.addWidget(w, stretch=1)
+        vbox.addLayout(badge_row)
+
+        # Lưới thông số động học (2x3)
         grid = QGridLayout()
-        grid.setSpacing(8)
+        grid.setSpacing(6)
         val_style = (
-            "font-family: 'Consolas', monospace; font-size: 14px; font-weight: bold; "
-            "color: #f8fafc; background-color: #1e293b; padding: 6px; border-radius: 4px;"
+            "font-family: 'Consolas', monospace; font-size: 13px; font-weight: bold; "
+            "color: #f8fafc; background-color: #1e293b; padding: 5px 6px; border-radius: 4px;"
         )
 
         self.alt_label = QLabel("0 cm (0.00m)")
-        self.alt_label.setStyleSheet(val_style)
         self.speed_label = QLabel("0 cm/s")
-        self.speed_label.setStyleSheet(val_style)
-        self.yaw_label = QLabel("0°")
-        self.yaw_label.setStyleSheet(val_style)
+        self.yaw_label = QLabel("0.0° / 0.0°")
         self.roll_label = QLabel("0.0°")
-        self.roll_label.setStyleSheet(val_style)
         self.pitch_label = QLabel("0.0°")
-        self.pitch_label.setStyleSheet(val_style)
-        self.pos_est_label = QLabel("X: +0cm | Y: +0cm")
-        self.pos_est_label.setStyleSheet(val_style)
+        self.pos_est_label = QLabel("X:+0cm | Y:+0cm")
 
-        self.lat_label = QLabel(f"{HOME_LAT:.6f}")
-        self.lon_label = QLabel(f"{HOME_LON:.6f}")
-        self.timestamp_label = QLabel("0 ms")
+        for lbl in (
+            self.alt_label,
+            self.speed_label,
+            self.yaw_label,
+            self.roll_label,
+            self.pitch_label,
+            self.pos_est_label,
+        ):
+            lbl.setStyleSheet(val_style)
 
         items = [
             ("Độ cao (Alt):", self.alt_label, 0, 0),
-            ("Vận tốc (Speed):", self.speed_label, 0, 2),
-            ("Hướng mũi (Yaw):", self.yaw_label, 1, 0),
+            ("Vận tốc (GS):", self.speed_label, 0, 2),
+            ("Yaw / Heading:", self.yaw_label, 1, 0),
             ("Vị trí ước tính:", self.pos_est_label, 1, 2),
             ("Nghiêng Roll:", self.roll_label, 2, 0),
             ("Chúc Pitch:", self.pitch_label, 2, 2),
@@ -348,82 +354,119 @@ class MainWindow(QMainWindow):
             lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
             grid.addWidget(lbl, r, c)
             grid.addWidget(widget, r, c + 1)
-
         vbox.addLayout(grid)
 
+        # Thanh Pin (hiển thị % + mV)
         bat_row = QHBoxLayout()
-        bat_lbl = QLabel("Pin (Battery):")
+        bat_lbl = QLabel("Pin:")
         bat_lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
         bat_row.addWidget(bat_lbl)
         self.battery_bar = QProgressBar()
         self.battery_bar.setRange(0, 100)
         self.battery_bar.setValue(100)
-        self._update_battery_style(100)
+        self._update_battery_style(100, 12600, False)
         bat_row.addWidget(self.battery_bar, stretch=1)
         vbox.addLayout(bat_row)
 
         return group
 
     def _build_flight_controller_pad(self) -> QGroupBox:
-        group = QGroupBox("3. BẢNG ĐIỀU KHIỂN BAY (FLIGHT CONTROL PAD)")
+        group = QGroupBox("3. BẢNG ĐIỀU KHIỂN BAY (FLIGHT CONTROL PAD v1)")
         vbox = QVBoxLayout(group)
-        vbox.setSpacing(10)
+        vbox.setSpacing(8)
 
-        # Hàng 1: 3 nút Lệnh Chính (CMD_ACTION 0x05)
+        # Hàng 1: 4 nút Lệnh Chính (ARM/DISARM, TAKEOFF, LAND, RTL)
         action_row = QHBoxLayout()
-        action_row.setSpacing(8)
+        action_row.setSpacing(6)
+
+        self.arm_btn = QPushButton("ARM\n(Bật ĐC)")
+        self.arm_btn.setMinimumHeight(44)
+        self.arm_btn.setStyleSheet(
+            "QPushButton:enabled { background-color: #0f766e; border-color: #2dd4bf; color: white; }"
+        )
+        self.arm_btn.clicked.connect(self.on_arm_clicked)
+        action_row.addWidget(self.arm_btn)
 
         self.takeoff_btn = QPushButton("CẤT CÁNH\n(Takeoff)")
-        self.takeoff_btn.setMinimumHeight(46)
+        self.takeoff_btn.setMinimumHeight(44)
         self.takeoff_btn.setStyleSheet(
             "QPushButton:enabled { background-color: #15803d; border-color: #4ade80; color: white; }"
         )
-        self.takeoff_btn.clicked.connect(lambda: self.on_send_action_clicked(ActionType.TAKEOFF))
+        self.takeoff_btn.clicked.connect(self.on_takeoff_clicked)
         action_row.addWidget(self.takeoff_btn)
 
         self.land_btn = QPushButton("HẠ CÁNH\n(Land)")
-        self.land_btn.setMinimumHeight(46)
+        self.land_btn.setMinimumHeight(44)
         self.land_btn.setStyleSheet(
             "QPushButton:enabled { background-color: #b45309; border-color: #fbbf24; color: white; }"
         )
-        self.land_btn.clicked.connect(lambda: self.on_send_action_clicked(ActionType.LAND))
+        self.land_btn.clicked.connect(self.on_land_clicked)
         action_row.addWidget(self.land_btn)
 
-        self.rtl_btn = QPushButton("VỀ TRẠM\n(Auto RTL)")
-        self.rtl_btn.setMinimumHeight(46)
+        self.rtl_btn = QPushButton("VỀ TRẠM\n(RTL)")
+        self.rtl_btn.setMinimumHeight(44)
         self.rtl_btn.setStyleSheet(
             "QPushButton:enabled { background-color: #b91c1c; border-color: #f87171; color: white; }"
         )
-        self.rtl_btn.clicked.connect(lambda: self.on_send_action_clicked(ActionType.RTL))
+        self.rtl_btn.clicked.connect(self.on_rtl_clicked)
         action_row.addWidget(self.rtl_btn)
 
         vbox.addLayout(action_row)
 
-        # Hàng 2: Cấu hình khoảng cách mỗi bước di chuyển (đo bằng cm, dùng NumericLineEdit dễ sửa)
-        step_cfg_box = QGroupBox("Cấu Hình Khoảng Cách Mỗi Nhịp Di Chuyển (Đơn vị: cm)")
-        step_cfg_layout = QHBoxLayout(step_cfg_box)
-        step_cfg_layout.setSpacing(10)
+        # Hàng 2: Chọn chế độ (CMD_SET_MODE 0x16) & Truy vấn (GET_STATUS / GET_HISTORY)
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        mode_lbl = QLabel("Mode:")
+        mode_lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
+        mode_row.addWidget(mode_lbl)
 
-        step_cfg_layout.addWidget(QLabel("Bước bay ngang (cm):"))
-        self.step_xy_cm_input = NumericLineEdit(default_val=50, min_val=5, max_val=5000)
-        self.step_xy_cm_input.setFixedWidth(68)
+        self.mode_auto_btn = QPushButton("AUTO")
+        self.mode_auto_btn.clicked.connect(lambda: self.on_set_mode_clicked(SetModeValue.AUTO))
+        self.mode_hold_btn = QPushButton("HOLD")
+        self.mode_hold_btn.clicked.connect(lambda: self.on_set_mode_clicked(SetModeValue.HOLD))
+        self.mode_manual_btn = QPushButton("MANUAL")
+        self.mode_manual_btn.clicked.connect(lambda: self.on_set_mode_clicked(SetModeValue.MANUAL))
+
+        self.get_status_btn = QPushButton("Trạng thái")
+        self.get_status_btn.setToolTip("Gửi GET_STATUS (0x40)")
+        self.get_status_btn.clicked.connect(self.on_get_status_clicked)
+
+        self.get_history_btn = QPushButton("Lịch sử")
+        self.get_history_btn.setToolTip("Gửi GET_HISTORY (0x42) lấy 50 mẫu gần nhất")
+        self.get_history_btn.clicked.connect(self.on_get_history_clicked)
+
+        for btn in (
+            self.mode_auto_btn,
+            self.mode_hold_btn,
+            self.mode_manual_btn,
+            self.get_status_btn,
+            self.get_history_btn,
+        ):
+            mode_row.addWidget(btn)
+        vbox.addLayout(mode_row)
+
+        # Hàng 3: Cấu hình bước di chuyển (1..5 cm, mặc định 1 cm)
+        step_row = QHBoxLayout()
+        step_row.setSpacing(8)
+        step_row.addWidget(QLabel("Bước ngang (1~5 cm):"))
+        self.step_xy_cm_input = NumericLineEdit(default_val=1, min_val=1, max_val=5)
+        self.step_xy_cm_input.setFixedWidth(56)
         self.step_xy_cm_input.valueChanged.connect(self._update_dpad_button_labels)
-        step_cfg_layout.addWidget(self.step_xy_cm_input)
+        step_row.addWidget(self.step_xy_cm_input)
 
-        step_cfg_layout.addSpacing(12)
-        step_cfg_layout.addWidget(QLabel("Bước độ cao (cm):"))
-        self.step_alt_cm_input = NumericLineEdit(default_val=25, min_val=5, max_val=2000)
-        self.step_alt_cm_input.setFixedWidth(68)
+        step_row.addSpacing(10)
+        step_row.addWidget(QLabel("Bước độ cao (1~5 cm):"))
+        self.step_alt_cm_input = NumericLineEdit(default_val=1, min_val=1, max_val=5)
+        self.step_alt_cm_input.setFixedWidth(56)
         self.step_alt_cm_input.valueChanged.connect(self._update_dpad_button_labels)
-        step_cfg_layout.addWidget(self.step_alt_cm_input)
-        step_cfg_layout.addStretch()
+        step_row.addWidget(self.step_alt_cm_input)
+        step_row.addStretch()
+        vbox.addLayout(step_row)
 
-        vbox.addWidget(step_cfg_box)
-
-        # Hàng 3: Cụm phím điều hướng (D-Pad Hướng đi & Độ cao)
-        dpad_box = QGroupBox("Điều Khiển Theo Hướng Đi")
+        # Hàng 4: Cụm phím D-Pad (CMD_GOTO 0x13)
+        dpad_box = QGroupBox("Điều Khiển Theo Hướng Đi (Gửi CMD_GOTO 0x13)")
         dpad_layout = QHBoxLayout(dpad_box)
-        dpad_layout.setSpacing(12)
+        dpad_layout.setSpacing(10)
 
         dir_grid = QGridLayout()
         dir_grid.setSpacing(6)
@@ -435,28 +478,28 @@ class MainWindow(QMainWindow):
         )
 
         self.btn_north = QPushButton()
-        self.btn_north.setMinimumSize(95, 46)
+        self.btn_north.setMinimumSize(90, 44)
         self.btn_north.setStyleSheet(dpad_btn_style)
         self.btn_north.clicked.connect(
             lambda: self.on_nudge_direction_cm(dx_east_cm=0.0, dy_north_cm=float(self.step_xy_cm_input.value()))
         )
 
         self.btn_south = QPushButton()
-        self.btn_south.setMinimumSize(95, 46)
+        self.btn_south.setMinimumSize(90, 44)
         self.btn_south.setStyleSheet(dpad_btn_style)
         self.btn_south.clicked.connect(
             lambda: self.on_nudge_direction_cm(dx_east_cm=0.0, dy_north_cm=-float(self.step_xy_cm_input.value()))
         )
 
         self.btn_west = QPushButton()
-        self.btn_west.setMinimumSize(95, 46)
+        self.btn_west.setMinimumSize(90, 44)
         self.btn_west.setStyleSheet(dpad_btn_style)
         self.btn_west.clicked.connect(
             lambda: self.on_nudge_direction_cm(dx_east_cm=-float(self.step_xy_cm_input.value()), dy_north_cm=0.0)
         )
 
         self.btn_east = QPushButton()
-        self.btn_east.setMinimumSize(95, 46)
+        self.btn_east.setMinimumSize(90, 44)
         self.btn_east.setStyleSheet(dpad_btn_style)
         self.btn_east.clicked.connect(
             lambda: self.on_nudge_direction_cm(dx_east_cm=float(self.step_xy_cm_input.value()), dy_north_cm=0.0)
@@ -469,16 +512,16 @@ class MainWindow(QMainWindow):
         dpad_layout.addLayout(dir_grid, stretch=3)
 
         alt_vbox = QVBoxLayout()
-        alt_vbox.setSpacing(8)
+        alt_vbox.setSpacing(6)
         self.btn_alt_up = QPushButton()
-        self.btn_alt_up.setMinimumHeight(52)
+        self.btn_alt_up.setMinimumHeight(48)
         self.btn_alt_up.setStyleSheet(dpad_btn_style)
         self.btn_alt_up.clicked.connect(
             lambda: self.on_nudge_direction_cm(d_alt_cm=float(self.step_alt_cm_input.value()))
         )
 
         self.btn_alt_down = QPushButton()
-        self.btn_alt_down.setMinimumHeight(52)
+        self.btn_alt_down.setMinimumHeight(48)
         self.btn_alt_down.setStyleSheet(dpad_btn_style)
         self.btn_alt_down.clicked.connect(
             lambda: self.on_nudge_direction_cm(d_alt_cm=-float(self.step_alt_cm_input.value()))
@@ -490,11 +533,6 @@ class MainWindow(QMainWindow):
 
         self._update_dpad_button_labels()
         vbox.addWidget(dpad_box)
-
-        # Giữ nút phụ trợ ẩn để tương thích kiểm thử tự động (không hiển thị làm rối UI)
-        self.send_wp_btn = QPushButton()
-        self.send_wp_btn.setVisible(False)
-        self.send_wp_btn.clicked.connect(self.on_send_waypoints_clicked)
 
         return group
 
@@ -509,7 +547,7 @@ class MainWindow(QMainWindow):
         self.btn_alt_down.setText(f"▼ HẠ THẤP\n(-{alt_cm} cm)")
 
     def _build_radar_and_log_panel(self) -> QGroupBox:
-        group = QGroupBox("RADAR ƯỚC TÍNH VỊ TRÍ UAV (ĐƠN VỊ: CM) & NHẬT KÝ LỆNH")
+        group = QGroupBox("RADAR ƯỚC TÍNH VỊ TRÍ UAV (CM) & NHẬT KÝ SỰ KIỆN / ACK")
         vbox = QVBoxLayout(group)
         vbox.setSpacing(6)
 
@@ -519,13 +557,13 @@ class MainWindow(QMainWindow):
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMaximumHeight(110)
+        self.log_view.setMaximumHeight(145)
         vbox.addWidget(self.log_view, stretch=1)
 
         return group
 
     # ==================================================================
-    # Quản lý trạng thái & Hiển thị Telemetry (theo đơn vị cm)
+    # Quản lý trạng thái & Cập nhật Telemetry v1
     # ==================================================================
     def append_log(self, text: str) -> None:
         now = datetime.now().strftime("%H:%M:%S")
@@ -534,10 +572,15 @@ class MainWindow(QMainWindow):
     def _set_controls_enabled(self, authenticated: bool) -> None:
         self.is_authenticated = authenticated
         for btn in (
-            self.send_wp_btn,
+            self.arm_btn,
             self.takeoff_btn,
             self.land_btn,
             self.rtl_btn,
+            self.mode_auto_btn,
+            self.mode_hold_btn,
+            self.mode_manual_btn,
+            self.get_status_btn,
+            self.get_history_btn,
             self.btn_north,
             self.btn_south,
             self.btn_west,
@@ -547,181 +590,264 @@ class MainWindow(QMainWindow):
         ):
             btn.setEnabled(authenticated)
 
-    def _update_battery_style(self, battery: int) -> None:
-        if battery < 20:
-            self.battery_bar.setFormat(f"{battery}% (PIN YẾU!)")
+    def _update_battery_style(self, percent: int, battery_mv: int, low_flag: bool) -> None:
+        self.battery_bar.setValue(percent)
+        volts = battery_mv / 1000.0
+        if low_flag or percent < 20:
+            self.battery_bar.setFormat(f"{percent}% ({volts:.2f}V - PIN YẾU!)")
             self.battery_bar.setStyleSheet(
                 "QProgressBar::chunk { background-color: #dc2626; border-radius: 3px; }"
             )
         else:
-            self.battery_bar.setFormat(f"{battery}%")
+            self.battery_bar.setFormat(f"{percent}% ({volts:.2f}V / {battery_mv}mV)")
             self.battery_bar.setStyleSheet(
                 "QProgressBar::chunk { background-color: #16a34a; border-radius: 3px; }"
             )
 
     def update_telemetry_ui(self, t: TelemetryPayload) -> None:
-        """Cập nhật giao diện khi nhận gói UDP TELEMETRY (0x03) từ Server."""
-        self.current_lat = t.latitude
-        self.current_lon = t.longitude
-        if t.altitude > 0.1:
-            self.current_alt = t.altitude
+        """Cập nhật toàn bộ giao diện khi nhận gói TCP TELEMETRY_PUSH (0x21)."""
+        self.current_lat_e7 = t.lat_e7
+        self.current_lon_e7 = t.lon_e7
+        if t.alt_cm > 0:
+            self.current_alt_cm = t.alt_cm
+        self.is_uav_armed = t.is_armed
 
-        dx_cm, dy_cm = gps_to_cm(t.latitude, t.longitude)
-        alt_cm = t.altitude * 100.0
-        speed_cms = t.speed * 100.0
+        # Cập nhật vị trí trên Radar trước (để tự chốt HOME nếu là mẫu đầu tiên)
+        self.map_widget.update_uav_position(
+            lat_e7=t.lat_e7,
+            lon_e7=t.lon_e7,
+            flight_mode=t.flight_mode,
+            alt_cm=t.alt_cm,
+            flags=t.flags,
+        )
 
-        self.alt_label.setText(f"{alt_cm:.0f} cm ({t.altitude:.2f}m)")
-        self.speed_label.setText(f"{speed_cms:.0f} cm/s")
-        self.roll_label.setText(f"{t.roll:.1f}°")
-        self.pitch_label.setText(f"{t.pitch:.1f}°")
-        self.yaw_label.setText(f"{t.yaw:.0f}°")
+        dx_cm, dy_cm = e7_to_cm(
+            t.lat_e7,
+            t.lon_e7,
+            self.map_widget.home_lat_e7,
+            self.map_widget.home_lon_e7,
+        )
+
+        # Động học
+        self.alt_label.setText(f"{t.alt_cm} cm ({t.alt_m:.2f}m)")
+        self.speed_label.setText(f"{t.ground_speed_cm_s} cm/s")
+        self.yaw_label.setText(f"{t.yaw_deg:.1f}° / {t.heading_deg:.1f}°")
+        self.roll_label.setText(f"{t.roll_deg:.1f}°")
+        self.pitch_label.setText(f"{t.pitch_deg:.1f}°")
         self.pos_est_label.setText(f"X:{dx_cm:+.0f}cm | Y:{dy_cm:+.0f}cm")
 
-        self.lat_label.setText(f"{t.latitude:.6f}")
-        self.lon_label.setText(f"{t.longitude:.6f}")
-        self.timestamp_label.setText(f"{t.timestamp_ms} ms")
+        # Huy hiệu cờ trạng thái & tín hiệu
+        if t.is_armed:
+            self.arm_badge.setText("ARMED")
+            self.arm_badge.setStyleSheet(
+                "font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; "
+                "padding: 3px 8px; border-radius: 4px; background-color: #14532d; color: #86efac;"
+            )
+            self.arm_btn.setText("DISARM\n(Tắt ĐC)")
+        else:
+            self.arm_badge.setText("DISARMED")
+            self.arm_badge.setStyleSheet(
+                "font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; "
+                "padding: 3px 8px; border-radius: 4px; background-color: #1e293b; color: #94a3b8;"
+            )
+            self.arm_btn.setText("ARM\n(Bật ĐC)")
 
-        self.battery_bar.setValue(t.battery)
-        self._update_battery_style(t.battery)
+        if t.has_gps_fix:
+            self.gps_badge.setText("GPS FIX")
+            self.gps_badge.setStyleSheet(
+                "font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; "
+                "padding: 3px 8px; border-radius: 4px; background-color: #0c4a6e; color: #7dd3fc;"
+            )
+        else:
+            self.gps_badge.setText("NO GPS")
+            self.gps_badge.setStyleSheet(
+                "font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; "
+                "padding: 3px 8px; border-radius: 4px; background-color: #7f1d1d; color: #fecaca;"
+            )
 
+        self.sats_label.setText(f"Sats: {t.satellites}")
+        self.rssi_label.setText(f"RSSI: {t.rssi} dBm")
+
+        # Pin
+        self._update_battery_style(t.battery_percent, t.battery_mv, t.is_low_battery)
+
+        # Chế độ bay & cảnh báo Safe RTL
         try:
-            mode_enum = FlightMode(t.flight_mode)
-            mode_text = mode_enum.label_vi()
+            mode_text = FlightMode(t.flight_mode).label_vi()
         except ValueError:
             mode_text = f"{t.flight_mode}: UNKNOWN"
 
-        if t.flight_mode == FlightMode.AUTO_RTL:
+        if t.is_rtl_active or t.flight_mode == int(FlightMode.RTL):
             self.flight_mode_label.setText("UAV ĐANG TỰ ĐỘNG BAY VỀ (SAFE RTL)")
             self.flight_mode_label.setStyleSheet(
-                "padding: 8px; border-radius: 5px; background-color: #854d0e; color: #fef08a; font-weight: bold;"
+                "padding: 7px; border-radius: 5px; background-color: #854d0e; color: #fef08a; font-weight: bold;"
             )
         else:
             self.flight_mode_label.setText(mode_text)
             self.flight_mode_label.setStyleSheet(
-                "padding: 8px; border-radius: 5px; background-color: #1e293b; color: #38bdf8; font-weight: bold;"
+                "padding: 7px; border-radius: 5px; background-color: #1e293b; color: #38bdf8; font-weight: bold;"
             )
-
-        self.map_widget.update_uav_position(
-            lat=t.latitude,
-            lon=t.longitude,
-            flight_mode=t.flight_mode,
-            alt=t.altitude,
-            yaw=t.yaw,
-        )
 
     def _on_telemetry_timeout(self, timed_out: bool) -> None:
         if timed_out and self.is_authenticated:
-            self.flight_mode_label.setText("Mất tín hiệu Telemetry (UDP Timeout > 3s)")
+            self.flight_mode_label.setText("Mất tín hiệu Telemetry (> 3s)")
             self.flight_mode_label.setStyleSheet(
-                "padding: 8px; border-radius: 5px; background-color: #991b1b; color: #fecaca; font-weight: bold;"
+                "padding: 7px; border-radius: 5px; background-color: #991b1b; color: #fecaca; font-weight: bold;"
             )
-            self.append_log("[CẢNH BÁO] Quá 3 giây không nhận được gói UDP Telemetry (0x03)!")
+            self.append_log("[CẢNH BÁO] Quá 3 giây chưa nhận được TELEMETRY_PUSH (0x21)!")
+
+    def _on_cmd_ack_received(self, ack: CmdAckPayload) -> None:
+        try:
+            cmd_name = OpCode(ack.cmd_type).name
+        except ValueError:
+            cmd_name = f"0x{ack.cmd_type:02X}"
+        try:
+            status_text = ErrorCode(ack.status).label_vi()
+        except ValueError:
+            status_text = f"ERR({ack.status})"
+        self.append_log(f"[RX <- ACK] {cmd_name} (seq={ack.cmd_seq}) -> {status_text}")
+
+    def _on_status_received(self, st: StatusResPayload) -> None:
+        if st.status == ErrorCode.OK:
+            self.update_telemetry_ui(st.telemetry)
+            self.append_log(f"[RX <- STATUS_RES] OK | mode={st.mode} | alt={st.telemetry.alt_cm}cm")
+        else:
+            try:
+                err_name = ErrorCode(st.status).label_vi()
+            except ValueError:
+                err_name = f"ERR({st.status})"
+            self.append_log(f"[RX <- STATUS_RES] {err_name}")
+
+    def _on_history_received(self, status: int, samples: List[TelemetryPayload]) -> None:
+        self.last_history = list(samples)
+        if status != ErrorCode.OK:
+            self.append_log(f"[RX <- HISTORY_RES] Lỗi truy vấn lịch sử: status={status}")
+            return
+        if not samples:
+            self.append_log("[RX <- HISTORY_RES] Không có mẫu lịch sử nào trong khoảng thời gian yêu cầu.")
+            return
+        first, last = samples[0], samples[-1]
+        self.append_log(
+            f"[RX <- HISTORY_RES] Nhận {len(samples)} mẫu | "
+            f"Đầu: alt={first.alt_cm}cm, gs={first.ground_speed_cm_s}cm/s | "
+            f"Cuối: alt={last.alt_cm}cm, gs={last.ground_speed_cm_s}cm/s"
+        )
+
+    def _on_event_received(self, ev: EventPayload) -> None:
+        try:
+            ev_name = EventCode(ev.event_code).label_vi()
+        except ValueError:
+            ev_name = f"EVENT({ev.event_code})"
+        self.append_log(f"[EVENT] {ev_name}: {ev.message}")
+
+        if ev.event_code in (EventCode.UAV_OFFLINE, EventCode.TELEMETRY_STALE):
+            self.flight_mode_label.setText(f"CẢNH BÁO: {ev.message}")
+            self.flight_mode_label.setStyleSheet(
+                "padding: 7px; border-radius: 5px; background-color: #991b1b; color: #fecaca; font-weight: bold;"
+            )
+        elif ev.event_code == EventCode.RTL_ACTIVE:
+            self.flight_mode_label.setText("UAV ĐANG TỰ ĐỘNG BAY VỀ (SAFE RTL)")
+            self.flight_mode_label.setStyleSheet(
+                "padding: 7px; border-radius: 5px; background-color: #854d0e; color: #fef08a; font-weight: bold;"
+            )
+
+    def _on_error_received(self, err: ErrorPayload) -> None:
+        try:
+            err_name = ErrorCode(err.status).label_vi()
+        except ValueError:
+            err_name = f"ERR({err.status})"
+        self.append_log(f"[ERROR] {err_name} | {err.message}")
 
     # ==================================================================
-    # Điều khiển Bay theo Hướng đi (đơn vị cm -> đóng gói CMD_WAYPOINT 0x04)
+    # Điều khiển Bay v1 (ARM, TAKEOFF, LAND, RTL, SET_MODE, GOTO, WAYPOINT)
     # ==================================================================
+    def on_arm_clicked(self) -> None:
+        if self.is_authenticated and self.tcp_worker is not None:
+            self.tcp_worker.send_arm()
+
+    def on_takeoff_clicked(self) -> None:
+        if self.is_authenticated and self.tcp_worker is not None:
+            self.target_alt_cm = max(10, self.current_alt_cm)
+            self.tcp_worker.send_takeoff()
+
+    def on_land_clicked(self) -> None:
+        if self.is_authenticated and self.tcp_worker is not None:
+            self.map_widget.set_target_point(None)
+            self.tcp_worker.send_land()
+
+    def on_rtl_clicked(self) -> None:
+        if self.is_authenticated and self.tcp_worker is not None:
+            self.map_widget.set_target_point(None)
+            self.map_widget.set_waypoints([])
+            self.tcp_worker.send_rtl()
+
+    def on_set_mode_clicked(self, mode: SetModeValue) -> None:
+        if self.is_authenticated and self.tcp_worker is not None:
+            self.tcp_worker.send_set_mode(int(mode))
+
+    def on_get_status_clicked(self) -> None:
+        if self.is_authenticated and self.tcp_worker is not None:
+            self.tcp_worker.send_get_status()
+
+    def on_get_history_clicked(self) -> None:
+        if self.is_authenticated and self.tcp_worker is not None:
+            now_ms = int(time.time() * 1000)
+            self.tcp_worker.send_get_history(from_ms=0, to_ms=now_ms + 86_400_000, max_samples=50)
+
     def on_nudge_direction_cm(
         self,
         dx_east_cm: float = 0.0,
         dy_north_cm: float = 0.0,
         d_alt_cm: float = 0.0,
     ) -> None:
-        self.on_nudge_direction(
-            dx_east=dx_east_cm / 100.0,
-            dy_north=dy_north_cm / 100.0,
-            d_alt=d_alt_cm / 100.0,
-        )
-
-    def on_nudge_direction(
-        self,
-        dx_east: float = 0.0,
-        dy_north: float = 0.0,
-        d_alt: float = 0.0,
-    ) -> None:
+        """
+        Điều hướng theo bước cm -> tính tọa độ đích (lat_e7, lon_e7, alt_cm)
+        và gửi gói `CMD_GOTO (0x13)` chuẩn v1.
+        """
         if not self.is_authenticated or self.tcp_worker is None:
             return
 
-        # Nếu đang có điểm đích đơn lẻ chưa bay tới xong thì cộng nối tiếp từ điểm đích đó
-        # để bấm liên tiếp nhiều lần vẫn chính xác từng nhịp 50cm
-        if len(self.map_widget.canvas_map.waypoints) == 1:
-            base_lat = self.map_widget.canvas_map.waypoints[0].latitude
-            base_lon = self.map_widget.canvas_map.waypoints[0].longitude
+        if self.map_widget.canvas_map.target_point is not None:
+            base_lat_e7, base_lon_e7 = self.map_widget.canvas_map.target_point
         else:
-            base_lat = self.current_lat
-            base_lon = self.current_lon
+            base_lat_e7, base_lon_e7 = self.current_lat_e7, self.current_lon_e7
 
-        target_lat = round_float32(base_lat + (dy_north / METERS_PER_DEG_LAT))
-        target_lon = round_float32(base_lon + (dx_east / METERS_PER_DEG_LON))
-        target_alt = round_float32(max(0.2, min(50.0, self.current_alt + d_alt)))
-        self.current_alt = target_alt
-
-        wp = WaypointItem(
-            latitude=target_lat,
-            longitude=target_lon,
-            altitude=target_alt,
-            speed=round_float32(self.current_speed),
+        target_lat_e7, target_lon_e7 = cm_to_e7(
+            dx_east_cm=dx_east_cm,
+            dy_north_cm=dy_north_cm,
+            home_lat_e7=base_lat_e7,
+            home_lon_e7=base_lon_e7,
         )
-        self.map_widget.set_waypoints([wp])
-        self.tcp_worker.send_waypoints([wp])
+        if d_alt_cm != 0:
+            self.target_alt_cm = max(1, min(1_000_000, int(round(self.target_alt_cm + d_alt_cm))))
+        target_alt_cm = max(1, self.target_alt_cm)
 
-    def _on_map_coordinate_clicked(self, lat: float, lon: float) -> None:
-        lat_f32 = round_float32(lat)
-        lon_f32 = round_float32(lon)
-        self.wp_lat_spin.setValue(lat_f32)
-        self.wp_lon_spin.setValue(lon_f32)
-        wp = WaypointItem(
-            latitude=lat_f32,
-            longitude=lon_f32,
-            altitude=round_float32(max(0.5, self.current_alt)),
-            speed=round_float32(self.current_speed),
+        self.map_widget.set_target_point((target_lat_e7, target_lon_e7))
+        self.tcp_worker.send_goto(target_lat_e7, target_lon_e7, target_alt_cm)
+
+    def _on_map_coordinate_clicked(self, lat_e7: int, lon_e7: int) -> None:
+        dx_cm, dy_cm = e7_to_cm(
+            lat_e7, lon_e7, self.map_widget.home_lat_e7, self.map_widget.home_lon_e7
         )
-        self.map_widget.set_waypoints([wp])
-        dx_cm, dy_cm = gps_to_cm(lat_f32, lon_f32)
-        self.append_log(f"[Radar] Chọn điểm đích: X={dx_cm:+.0f}cm, Y={dy_cm:+.0f}cm")
+        self.append_log(f"[Radar] Chọn điểm đích CMD_GOTO: X={dx_cm:+.0f}cm, Y={dy_cm:+.0f}cm")
         if self.is_authenticated and self.tcp_worker is not None:
-            self.tcp_worker.send_waypoints([wp])
+            alt_cm = max(10, self.target_alt_cm)
+            self.map_widget.set_target_point((lat_e7, lon_e7))
+            self.tcp_worker.send_goto(lat_e7, lon_e7, alt_cm)
 
-    def _load_sample_waypoints(self) -> None:
-        """Lộ trình khảo sát mẫu 3 điểm trong phạm vi nhỏ (~100cm - 150cm quanh HOME)."""
-        p1_lat, p1_lon = cm_to_gps(100.0, 100.0)
-        p2_lat, p2_lon = cm_to_gps(-100.0, 150.0)
-        p3_lat, p3_lon = cm_to_gps(120.0, -100.0)
-        self.waypoints = [
-            WaypointItem(latitude=p1_lat, longitude=p1_lon, altitude=1.2, speed=0.8),
-            WaypointItem(latitude=p2_lat, longitude=p2_lon, altitude=1.5, speed=0.8),
-            WaypointItem(latitude=p3_lat, longitude=p3_lon, altitude=1.2, speed=0.8),
-        ]
-        self.map_widget.set_waypoints(self.waypoints)
-
-    def on_add_waypoint(self) -> None:
-        if len(self.waypoints) >= MAX_WAYPOINTS:
-            return
-        wp = WaypointItem(
-            latitude=round_float32(self.wp_lat_spin.value()),
-            longitude=round_float32(self.wp_lon_spin.value()),
-            altitude=round_float32(self.wp_alt_spin.value()),
-            speed=round_float32(self.wp_speed_spin.value()),
-        )
-        self.waypoints.append(wp)
-        self.map_widget.set_waypoints(self.waypoints)
-
-    def on_send_waypoints_clicked(self) -> None:
+    def send_mission_waypoints(self, waypoints: List[WaypointItem]) -> None:
+        """Gửi danh sách hành trình `CMD_WAYPOINT (0x15)` (1..50 điểm)."""
         if not self.is_authenticated or self.tcp_worker is None:
             return
-        if not self.waypoints:
-            self._load_sample_waypoints()
-        self.map_widget.set_waypoints(self.waypoints)
-        self.tcp_worker.send_waypoints(list(self.waypoints))
-
-    def on_send_action_clicked(self, action: ActionType) -> None:
-        if not self.is_authenticated or self.tcp_worker is None:
+        if not (1 <= len(waypoints) <= MAX_WAYPOINTS):
             return
-        if action in (ActionType.RTL, ActionType.LAND):
-            self.map_widget.set_waypoints([])
-        self.tcp_worker.send_action(int(action))
+        self.waypoints = list(waypoints)
+        self.map_widget.set_target_point(None)
+        self.map_widget.set_waypoints(self.waypoints)
+        self.tcp_worker.send_waypoints(self.waypoints)
 
     # ==================================================================
-    # Kết nối & Ngắt kết nối
+    # Kết nối & Ngắt kết nối TCP v1
     # ==================================================================
     def on_connect_clicked(self) -> None:
         if self.tcp_worker is not None and self.tcp_worker.isRunning():
@@ -729,12 +855,12 @@ class MainWindow(QMainWindow):
 
         server_ip = self.ip_input.text().strip()
         tcp_port = self.tcp_port_input.value()
-        udp_port = self.udp_port_input.value()
         device_id = self.device_id_input.text().strip()
-        secret_key = self.secret_key_input.text()
+        password = self.secret_key_input.text()
+        salt_hex = self.salt_hex
 
         if not server_ip or not device_id:
-            QMessageBox.warning(self, "Thiếu thông tin", "Vui lòng nhập Server IP và Device ID!")
+            QMessageBox.warning(self, "Thiếu thông tin", "Vui lòng nhập Server IP và User ID!")
             return
 
         self.connect_btn.setEnabled(False)
@@ -745,22 +871,28 @@ class MainWindow(QMainWindow):
             "background-color: #1e293b; border-radius: 4px;"
         )
 
-        if self.udp_worker is None or not self.udp_worker.isRunning():
-            self.udp_worker = UdpTelemetryWorker(udp_port=udp_port, parent=self)
-            self.udp_worker.telemetry_received.connect(self.update_telemetry_ui)
-            self.udp_worker.telemetry_timeout.connect(self._on_telemetry_timeout)
-            self.udp_worker.log_message.connect(self.append_log)
-            self.udp_worker.start()
+        self.map_widget.canvas_map.reset_home(0, 0)
+        self.map_widget.set_target_point(None)
 
         self.tcp_worker = TcpClientWorker(
             server_ip=server_ip,
             tcp_port=tcp_port,
             device_id=device_id,
-            secret_key=secret_key,
+            password=password,
+            salt_hex=salt_hex,
+            uav_id=1,
+            rate_hz=0,
             parent=self,
         )
         self.tcp_worker.auth_result.connect(self._on_auth_result)
         self.tcp_worker.connection_closed.connect(self._on_connection_closed)
+        self.tcp_worker.telemetry_received.connect(self.update_telemetry_ui)
+        self.tcp_worker.telemetry_timeout.connect(self._on_telemetry_timeout)
+        self.tcp_worker.cmd_ack_received.connect(self._on_cmd_ack_received)
+        self.tcp_worker.status_received.connect(self._on_status_received)
+        self.tcp_worker.history_received.connect(self._on_history_received)
+        self.tcp_worker.event_received.connect(self._on_event_received)
+        self.tcp_worker.error_received.connect(self._on_error_received)
         self.tcp_worker.command_sent.connect(self.append_log)
         self.tcp_worker.log_message.connect(self.append_log)
         self.tcp_worker.start()
@@ -770,10 +902,6 @@ class MainWindow(QMainWindow):
             self.tcp_worker.stop_worker()
             self.tcp_worker.wait(1500)
             self.tcp_worker = None
-        if self.udp_worker is not None:
-            self.udp_worker.stop_worker()
-            self.udp_worker.wait(1500)
-            self.udp_worker = None
 
         self._set_controls_enabled(False)
         self.connect_btn.setEnabled(True)
@@ -785,16 +913,17 @@ class MainWindow(QMainWindow):
         )
         self.append_log("[Hệ thống] Đã ngắt kết nối.")
 
-    def _on_auth_result(self, success: bool, message: str, session_token: str) -> None:
+    def _on_auth_result(self, success: bool, message: str, token_hex: str) -> None:
         if success:
-            self.session_token = session_token
+            self.session_token = token_hex
             self._set_controls_enabled(True)
-            self.conn_status_label.setText(f"CONNECTED ({session_token})")
+            short_tok = token_hex[:12] + "..." if len(token_hex) > 12 else token_hex
+            self.conn_status_label.setText(f"CONNECTED ({short_tok})")
             self.conn_status_label.setStyleSheet(
                 "font-weight: bold; color: #4ade80; padding: 4px 10px; "
                 "background-color: #1e293b; border-radius: 4px;"
             )
-            self.append_log(f"[Xác thực OK] {message}")
+            self.append_log(f"[Xác thực OK] {message} | token={short_tok}")
         else:
             self._set_controls_enabled(False)
             self.connect_btn.setEnabled(True)
