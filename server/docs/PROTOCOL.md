@@ -134,7 +134,7 @@ port, tài khoản, đường dẫn log yêu cầu restart và được log rõ 
 GUI `user/` và ESP32 hiện dùng giao thức cũ 8 byte, **không tương thích** server v1.
 Hai phần client đó nằm ngoài phạm vi chỉnh sửa server. Mã server giao thức cũ đã
 được bỏ để tránh chạy nhầm; server hiện tại chỉ build bằng `Makefile`.
-Các công cụ v1 ở `tools/`, kiểm thử ở `tests/`.
+Mã công cụ và kiểm thử không nằm trong bản bàn giao. Gateway dùng `protocol.py` cho hằng giao thức và đóng khung.
 
 Frontend riêng kết nối qua thành phần server `web_gateway.py`: HTTP API
 được chuyển sang kết nối ROLE_USER v1; server không chứa HTML và không mở WebSocket.

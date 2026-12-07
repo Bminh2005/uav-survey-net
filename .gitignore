@@ -1,4 +1,6 @@
 /server/practice/
+/server/tests/
+/server/tools/
 /server/bin/
 /server/build/
 /server/.venv/

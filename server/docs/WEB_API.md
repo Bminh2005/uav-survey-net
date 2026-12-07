@@ -50,11 +50,9 @@ Không có telemetry giả khi UAV chưa gửi dữ liệu.
 
 Các API `/ws`, `/api/status`, `/api/history`, JSON mission/mode đã được bỏ để
 thu gọn. Giao thức TCP vẫn giữ GET_STATUS, GET_HISTORY, mission và SET_MODE;
-các bài kiểm thử TCP trong `tests/` kiểm tra các chức năng đó.
+client TCP có thể sử dụng theo đặc tả trong `PROTOCOL.md`.
 
-## Kiểm thử
+## Phạm vi bàn giao
 
-`make test-web PYTHON=.venv/bin/python` khởi chạy core C ở port riêng, kiểm tra
-HTTP login, reuse kết nối, request đồng thời, chuyển lệnh/ACK, telemetry, lỗi/offline.
-Test xác nhận không còn HTML/route giao diện, đồng thời kiểm tra CORS cho frontend riêng.
-Không sửa code ESP32 hoặc code frontend bên ngoài server.
+Chỉ có mã server và thư viện chạy thật. Không kèm frontend, firmware, simulator,
+CLI hay mã kiểm thử. `protocol.py` là helper giao thức mà gateway cần để chạy.

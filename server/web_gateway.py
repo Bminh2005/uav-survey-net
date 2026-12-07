@@ -17,8 +17,7 @@ import sys
 import time
 from aiohttp import web
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'tools'))
-from protocol_v1 import (
+from protocol import (
     HEADER, frame, AUTH_CHALLENGE, AUTH_REQ, AUTH_RES, TAKEOFF, LAND, RTL,
     GOTO, ARM, WAYPOINT, ACK, PUSH, SUBSCRIBE, PING, PONG,
     GET_STATUS, STATUS, EVENT, ERROR,

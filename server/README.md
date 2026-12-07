@@ -77,29 +77,21 @@ Các lệnh/lịch sử đầy đủ theo PDF vẫn có trên giao thức TCP.
 RTL, watchdog bay, pin thấp và geofence do UAV thực hiện; server chỉ chuyển lệnh
 RTL từ User và báo các cờ UAV gửi về. Xem [WEB_API.md](docs/WEB_API.md).
 
-## Kiểm thử
+## Tài khoản và thư viện chạy thật
 
-```bash
-make test
-make test-web PYTHON=.venv/bin/python
+Tài khoản được lưu trong `config/accounts.txt` theo dạng:
+
+```text
+ID ROLE SALT_HEX HASH_HEX
 ```
 
-Test chạy server C thật với các peer kiểm thử: 20 User, xác thực, khung chia/dính,
-50 waypoint, ACK đúng User, UDP token/thứ tự, history, CSV, timeout, client chậm,
-đóng socket và HTTP. Không cần ESP32 để chạy test.
+Role 1 là UAV, role 2 là User. Salt là 16 byte; hash là
+`SHA256(salt || password)` gồm 32 byte, ghi dạng hex.
+Tài khoản demo: User `operator` / `user-demo`, UAV `uav01` / `uav-demo`.
 
-Kiểm tra bộ nhớ nếu đã cài Valgrind:
-
-```bash
-SERVER_PREFIX='valgrind --leak-check=full --track-fds=yes --error-exitcode=99' python3 tests/test_server.py
-```
-
-`tests/` chứa kiểm thử tự động; `tools/` giữ helper giao thức mà gateway dùng,
-tiện ích tạo tài khoản và simulator phục vụ kiểm thử, không phải firmware.
-`user_cli.py` không cần cho luồng hiện tại nên đã bỏ. Có thể chạy simulator khi
-chưa có thiết bị. `bin/` là kết quả biên dịch, được `make` tự tạo lại.
-Tài khoản UAV demo `uav01` / `uav-demo`. Tạo tài khoản mới bằng
-`python3 tools/create_account.py ID ROLE`, rồi thêm kết quả vào `config/accounts.txt`.
+`protocol.py` chỉ giữ các hằng giao thức và hàm đóng header cần cho gateway.
+Toàn bộ mã tools, simulator, CLI và kiểm thử đã được bỏ theo phạm vi bàn giao;
+không còn target `make test` hoặc `make test-web`.
 
 `config/server.conf` cấu hình cổng/timeout/log; SIGHUP reload timeout, các thay đổi
 cổng/tài khoản/đường dẫn log cần restart. CSV flush mỗi mẫu, xoay file ở 64 MiB.
