@@ -1,0 +1,12 @@
+idf_component_register(
+    SRCS 
+        "spi_devices/pmw3901/pmw3901.c"
+        "i2c_devices/vl53l0/vl53l0x.c"
+    INCLUDE_DIRS 
+        "spi_devices/pmw3901/include"
+        "i2c_devices/vl53l0/include"
+    REQUIRES 
+        driver 
+        esp_timer
+        esp_rom
+)
