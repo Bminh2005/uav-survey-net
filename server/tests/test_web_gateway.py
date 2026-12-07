@@ -37,7 +37,6 @@ async def receive(reader):
 
 async def main():
     tcp_port, udp_port = free_port(socket.SOCK_STREAM), free_port(socket.SOCK_DGRAM)
-    page_hash = hashlib.sha256((ROOT / 'web/web_client.html').read_bytes()).digest()
     with tempfile.TemporaryDirectory() as temp:
         config = Path(temp) / 'server.conf'
         config.write_text(f'tcp_port={tcp_port}\nudp_port={udp_port}\nping_ms=200\ntimeout_ms=1600\ncommand_ms=500\naccounts={ROOT}/config/accounts.txt\nlog={temp}/telemetry.csv\n')
@@ -78,7 +77,7 @@ async def main():
                     except (asyncio.IncompleteReadError, ConnectionError):
                         pass
                 uav_task = asyncio.create_task(uav_peer())
-                app = create_app(str(config), core_port=tcp_port)
+                app = create_app(str(config), core_port=tcp_port, web_origin='http://localhost:5173')
                 runner = web.AppRunner(app)
                 await runner.setup()
                 site = web.TCPSite(runner, '127.0.0.1', 0)
@@ -86,14 +85,23 @@ async def main():
                 port = site._server.sockets[0].getsockname()[1]
                 base = f'http://127.0.0.1:{port}'
                 async with ClientSession() as client:
-                    async with client.get(base) as response:
+                    async with client.get(base+'/api/telemetry') as response:
                         assert response.status == 401 and 'WWW-Authenticate' in response.headers
-                    async with client.get(base, headers={'Authorization': 'Basic '+base64.b64encode(b'operator:wrong').decode()}) as response:
+                    async with client.get(base+'/api/telemetry', headers={'Authorization': 'Basic '+base64.b64encode(b'operator:wrong').decode()}) as response:
                         assert response.status == 401
-                    async with client.get(base, headers=AUTH) as response:
-                        assert response.status == 200
-                        assert hashlib.sha256(await response.read()).digest() == page_hash
+                    async with client.get(base+'/api/telemetry', headers=AUTH) as response:
+                        assert response.status == 503
                         assert 'Set-Cookie' not in response.headers
+                    async with client.options(base+'/api/command', headers={
+                        'Origin':'http://localhost:5173',
+                        'Access-Control-Request-Method':'POST',
+                        'Access-Control-Request-Headers':'authorization,content-type',
+                    }) as response:
+                        assert response.status == 204
+                        assert response.headers['Access-Control-Allow-Origin']=='http://localhost:5173'
+                    async with client.get(base+'/api/telemetry', headers={'Origin':'http://localhost:5173'}) as response:
+                        assert response.status == 401
+                        assert response.headers['Access-Control-Allow-Origin']=='http://localhost:5173'
                     client.headers.update(AUTH)
                     async with client.get(base+'/api/telemetry') as response:
                         assert response.status == 503, await response.text()
@@ -107,7 +115,7 @@ async def main():
                         await asyncio.sleep(.02)
                     else: raise AssertionError('telemetry did not reach HTTP')
                     assert sample['alt'] == 15 and sample['lat'] == .00001 and sample['battery_mv'] == 12000
-                    # Existing HTML endpoints remain usable without editing its JS.
+                    # Existing JSON command format remains supported without serving HTML.
                     async with client.post(base+'/api/waypoint', json={'lat':.00003,'lon':.00004,'alt':20,'speed':1.2}) as response:
                         assert response.status == 200, await response.text()
                         result = await response.json()
@@ -129,7 +137,7 @@ async def main():
                         assert response.status == 403
                     # Same account in two browsers shares TCP, but each request gets its own ACK future.
                     async with ClientSession(headers=AUTH) as second:
-                        async with second.get(base, headers=AUTH) as response:
+                        async with second.get(base+'/api/telemetry', headers=AUTH) as response:
                             assert response.status == 200
                         assert len(app[STATE].sessions) == 1
                         first_reply, second_reply = await asyncio.gather(
@@ -140,7 +148,7 @@ async def main():
                             assert first_reply.status == second_reply.status == 200
                             assert (await first_reply.json())['command_type'] == TAKEOFF
                             assert (await second_reply.json())['command_type'] == ARM
-                    for path in ('/ws', '/api/history', '/api/status'):
+                    for path in ('/', '/web_client.html', '/ws', '/api/history', '/api/status'):
                         async with client.get(base+path) as response:
                             assert response.status == 404
                     # PONG survives across multiple heartbeat periods.
@@ -158,7 +166,7 @@ async def main():
                     await asyncio.sleep(.05)
                     async with client.get(base+'/api/telemetry') as response:
                         assert response.status in (401,503)
-                print('PASS: unchanged web HTML, login, per-account TCP reuse and concurrent ACK routing, HTTP telemetry, command/ACK/rejection, validation, heartbeat, UAV/core offline')
+                print('PASS: API-only server, login, per-account TCP reuse and concurrent ACK routing, HTTP telemetry, command/ACK/rejection, validation, heartbeat, UAV/core offline')
             finally:
                 udp.close()
                 if peer_writer: peer_writer.close()
@@ -169,7 +177,7 @@ async def main():
                 if runner: await runner.cleanup()
                 if proc.poll() is None:
                     proc.terminate(); await asyncio.to_thread(proc.wait,3)
-        assert hashlib.sha256((ROOT/'web/web_client.html').read_bytes()).digest()==page_hash
+        assert not (ROOT/'web/web_client.html').exists()
 
 if __name__ == '__main__':
     asyncio.run(main())

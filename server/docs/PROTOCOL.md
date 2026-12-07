@@ -136,8 +136,8 @@ Hai phần client đó nằm ngoài phạm vi chỉnh sửa server. Mã server g
 được bỏ để tránh chạy nhầm; server hiện tại chỉ build bằng `Makefile`.
 Các công cụ v1 ở `tools/`, kiểm thử ở `tests/`.
 
-Web HTML hiện tại được nối qua thành phần server `web_gateway.py`: HTTP API
-tương thích được chuyển sang kết nối ROLE_USER v1; bản gọn không mở WebSocket.
+Frontend riêng kết nối qua thành phần server `web_gateway.py`: HTTP API
+được chuyển sang kết nối ROLE_USER v1; server không chứa HTML và không mở WebSocket.
 Xem [WEB_API.md](WEB_API.md). Phần này không thay đổi giao thức UAV hay firmware.
 
 SHA-256 và random dùng thư viện OpenSSL (`libssl-dev`, link `-lcrypto`).

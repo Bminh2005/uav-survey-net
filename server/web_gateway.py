@@ -1,8 +1,8 @@
 """Server-side HTTP adapter; the C core remains the command router.
 
 Run from server/: python3 web_gateway.py --config config/server.conf
-The existing web/web_client.html is served unchanged. Each authenticated User
-account owns one ROLE_USER connection to the core; UAV TCP/UDP is unaffected.
+Only HTTP APIs are exposed; the web frontend is a separate project.
+Each authenticated User account owns one TCP connection to the C core.
 """
 import argparse
 import asyncio
@@ -23,9 +23,6 @@ from protocol_v1 import (
     GOTO, ARM, WAYPOINT, ACK, PUSH, SUBSCRIBE, PING, PONG,
     GET_STATUS, STATUS, EVENT, ERROR,
 )
-
-ROOT = Path(__file__).resolve().parent
-
 
 class GatewayError(Exception):
     def __init__(self, message, status=503, code=None):
@@ -355,17 +352,29 @@ STATE = web.AppKey('uav_gateway', Gateway)
 
 @web.middleware
 async def browser_session(request, handler):
+    origin = request.headers.get('Origin')
+    allowed = origin and origin in (f'{request.scheme}://{request.host}', request.app[STATE].web_origin)
     try:
-        if request.method == 'POST':
-            origin = request.headers.get('Origin')
-            if origin and origin != f'{request.scheme}://{request.host}':
-                raise GatewayError('cross-origin control request rejected', 403)
-        request['session'] = await request.app[STATE].session_for(request)
-        response = await handler(request)
+        if origin and not allowed:
+            raise GatewayError('web origin is not allowed', 403)
+        if request.method == 'OPTIONS':
+            response = web.Response(status=204, headers={
+                'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+            })
+        else:
+            request['session'] = await request.app[STATE].session_for(request)
+            response = await handler(request)
     except GatewayError as exc:
         response = web.json_response({'ok': False, 'error': str(exc), 'code': exc.code}, status=exc.status)
+    except web.HTTPException as exc:
+        response = exc
     if not response.prepared:
         response.headers['Cache-Control'] = 'no-store'
+        if allowed:
+            response.headers['Access-Control-Allow-Origin'] = origin
+            response.headers['Access-Control-Allow-Credentials'] = 'true'
+            response.headers['Vary'] = 'Origin'
     return response
 
 
@@ -376,10 +385,6 @@ async def json_body(request):
         return await request.json()
     except (ValueError, UnicodeError) as exc:
         raise GatewayError('invalid JSON', 400) from exc
-
-
-async def index(request):
-    return web.FileResponse(ROOT / 'web' / 'web_client.html')
 
 
 async def get_telemetry(request):
@@ -399,11 +404,11 @@ async def command(request):
     return web.json_response(result)
 
 
-def create_app(config='config/server.conf', core_host='127.0.0.1', core_port=None):
+def create_app(config='config/server.conf', core_host='127.0.0.1', core_port=None, web_origin=None):
     app = web.Application(middlewares=[browser_session], client_max_size=16384)
     app[STATE] = Gateway(config, core_host, core_port)
+    app[STATE].web_origin = web_origin
     app.add_routes([
-        web.get('/', index), web.get('/web_client.html', index),
         web.get('/api/telemetry', get_telemetry),
         web.post('/api/waypoint', command), web.post('/api/command', command),
     ])
@@ -429,8 +434,9 @@ def main():
     parser.add_argument('--core-port', type=int)
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8090)
+    parser.add_argument('--web-origin', help='Allowed frontend origin, e.g. http://localhost:5173')
     args = parser.parse_args()
-    web.run_app(create_app(args.config, args.core_host, args.core_port), host=args.host, port=args.port, access_log=None)
+    web.run_app(create_app(args.config, args.core_host, args.core_port, args.web_origin), host=args.host, port=args.port, access_log=None)
 
 
 if __name__ == '__main__':

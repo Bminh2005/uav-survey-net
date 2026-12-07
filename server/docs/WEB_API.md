@@ -1,7 +1,7 @@
 # HTTP API phía server
 
-Web hiện có chỉ dùng HTTP nên bản gọn không mở WebSocket. File HTML/JavaScript
-được phục vụ nguyên bản tại `/` hoặc `/web_client.html`, mặc định localhost:8090.
+Bản gọn chỉ mở HTTP API tại localhost:8090, không có frontend và không mở WebSocket.
+Không có route giao diện `/` hoặc `/web_client.html`. Frontend thuộc phần của thành viên khác.
 
 ## Xác thực
 
@@ -10,7 +10,11 @@ hộp đăng nhập. Gateway kiểm tra hash và tạo một kết nối TCP v1 
 Nhiều tab dùng chung kết nối, request vẫn có seq và ACK riêng. Không dùng cookie.
 Tối đa 64 User web, 32 pending request/User, kết nối rảnh 15 phút được đóng.
 
-POST có Origin khác origin server bị từ chối. Mặc định bind localhost;
+Origin khác server chỉ được phép nếu cấu hình `--web-origin`, ví dụ
+`--web-origin http://localhost:5173`. Gateway hỗ trợ OPTIONS preflight cho GET/POST,
+header Authorization/Content-Type và gửi CORS header cả khi trả lỗi 401.
+Client gửi HTTP Basic bằng Authorization; các origin khác không được cấu hình bị từ chối.
+Mặc định bind localhost;
 khi triển khai qua mạng ngoài môi trường demo, kết thúc HTTPS ở reverse proxy
 vì HTTP Basic không mã hóa mật khẩu. Gateway không ghi mật khẩu vào log.
 
@@ -46,10 +50,11 @@ Không có telemetry giả khi UAV chưa gửi dữ liệu.
 
 Các API `/ws`, `/api/status`, `/api/history`, JSON mission/mode đã được bỏ để
 thu gọn. Giao thức TCP vẫn giữ GET_STATUS, GET_HISTORY, mission và SET_MODE;
-có thể dùng User CLI khi cần kiểm tra các chức năng đó.
+các bài kiểm thử TCP trong `tests/` kiểm tra các chức năng đó.
 
 ## Kiểm thử
 
 `make test-web PYTHON=.venv/bin/python` khởi chạy core C ở port riêng, kiểm tra
 HTTP login, reuse kết nối, request đồng thời, chuyển lệnh/ACK, telemetry, lỗi/offline.
-Test so hash để xác nhận web HTML không đổi. Không sửa ESP32 hoặc web client.
+Test xác nhận không còn HTML/route giao diện, đồng thời kiểm tra CORS cho frontend riêng.
+Không sửa code ESP32 hoặc code frontend bên ngoài server.

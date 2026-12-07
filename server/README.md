@@ -30,11 +30,19 @@ Terminal 2, cũng tại `server/`:
 make web PYTHON=.venv/bin/python
 ```
 
-Mở [http://localhost:8090](http://localhost:8090).
-Trình duyệt hỏi tài khoản: demo `operator` / `user-demo`.
-Web HTML/JavaScript và firmware ESP32 được giữ nguyên.
+Gateway chỉ mở API tại `http://localhost:8090/api/...`, không chứa giao diện web.
+Tài khoản User demo `operator` / `user-demo`, gửi bằng HTTP Basic Authorization.
+Người làm frontend tự xây dựng/chạy web; phần ESP32 cũng thuộc thành viên khác.
 Phía drone cần thực hiện đúng [giao thức v1](docs/PROTOCOL.md).
 Chưa có UAV hoặc chưa có telemetry thì API trả lỗi 503, không tạo dữ liệu giả.
+
+Nếu frontend chạy tại origin khác, ví dụ cổng 5173, chạy gateway bằng:
+
+```bash
+.venv/bin/python web_gateway.py --web-origin http://localhost:5173
+```
+
+Gateway cho phép CORS đúng origin cấu hình, gồm preflight và header Authorization.
 
 Web cũ chưa có nút ARM; gửi một lần trước khi cất cánh:
 
@@ -56,7 +64,7 @@ Chỉ trả thành công sau khi UAV ACK. `Ctrl+C` dừng từng tiến trình.
 4. `src/protocol.c`: đọc/ghi số big-endian. SHA-256 và random gọi OpenSSL,
    không tự viết thuật toán mật mã.
 5. `src/storage.c`: một thread ghi CSV qua queue, không chặn vòng mạng.
-6. `web_gateway.py`: xác thực HTTP Basic và chuyển hai API web sang TCP v1.
+6. `web_gateway.py`: xác thực HTTP Basic và chuyển HTTP API sang TCP v1; không phục vụ HTML.
 
 Mỗi User web dùng một kết nối TCP; các tab cùng tài khoản dùng chung kết nối,
 nhưng mỗi request có seq riêng để không nhận nhầm ACK. Không có hệ cookie/session
@@ -86,8 +94,10 @@ Kiểm tra bộ nhớ nếu đã cài Valgrind:
 SERVER_PREFIX='valgrind --leak-check=full --track-fds=yes --error-exitcode=99' python3 tests/test_server.py
 ```
 
-`tools/uav_sim.py` và `tools/user_cli.py` chỉ là công cụ thử, không phải code firmware
-hay thành phần server. Có thể chạy simulator để thử web khi chưa có thiết bị.
+`tests/` chứa kiểm thử tự động; `tools/` giữ helper giao thức mà gateway dùng,
+tiện ích tạo tài khoản và simulator phục vụ kiểm thử, không phải firmware.
+`user_cli.py` không cần cho luồng hiện tại nên đã bỏ. Có thể chạy simulator khi
+chưa có thiết bị. `bin/` là kết quả biên dịch, được `make` tự tạo lại.
 Tài khoản UAV demo `uav01` / `uav-demo`. Tạo tài khoản mới bằng
 `python3 tools/create_account.py ID ROLE`, rồi thêm kết quả vào `config/accounts.txt`.
 
