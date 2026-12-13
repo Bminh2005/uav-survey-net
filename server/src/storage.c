@@ -2,7 +2,6 @@
 #include "storage.h"
 #include <inttypes.h>
 #include <string.h>
-#include <time.h>
 static const char *columns =
     "seq,timestamp_ms,lat_e7,lon_e7,alt_cm,roll_cdeg,pitch_cdeg,yaw_cdeg,heading_cdeg,gs_cm_s,batt_"
     "mv,mode,flags,sats,rssi,temp_cdeg,hum_cpct,press_x10,pm25,wind_cm_s\n";
@@ -14,7 +13,7 @@ static int open_log(storage_t *s) {
         return -1;
     if (ftell(s->file) == 0 && fputs(columns, s->file) == EOF)
         return -1;
-    return 0;
+    return fflush(s->file) ? -1 : 0;
 }
 static int write_sample(storage_t *s, const sample_t *t) {
     const uint8_t *p = t->data;
@@ -47,57 +46,42 @@ static void *storage_worker(void *arg) {
     storage_t *s = arg;
     for (;;) {
         sample_t sample;
-        int have = 0;
         pthread_mutex_lock(&s->mutex);
-        if (!s->count && !s->stop) {
-            struct timespec until;
-            clock_gettime(CLOCK_REALTIME, &until);
-            until.tv_sec++;
-            pthread_cond_timedwait(&s->ready, &s->mutex, &until);
+        while (!s->count && !s->stop)
+            pthread_cond_wait(&s->ready, &s->mutex);
+        if (!s->count) {
+            pthread_mutex_unlock(&s->mutex);
+            break;
         }
-        if (s->count) {
-            sample = s->queue[s->head];
-            s->head = (s->head + 1) % Q_CAP;
-            s->count--;
-            have = 1;
-        }
-        int done = s->stop && !have;
+        sample = s->queue[s->head];
+        s->head = (s->head + 1) % Q_CAP;
+        s->count--;
         pthread_mutex_unlock(&s->mutex);
-        if (have && !s->failed && write_sample(s, &sample)) {
+        if (!s->failed && (write_sample(s, &sample) || fflush(s->file))) {
             perror("storage write");
             s->failed = 1;
         }
-        if (s->file && fflush(s->file))
-            s->failed = 1;
-        if (done)
-            break;
     }
     return NULL;
 }
 int storage_start(storage_t *s, const char *path) {
     memset(s, 0, sizeof(*s));
     snprintf(s->path, sizeof(s->path), "%s", path);
-    if (open_log(s)) {
-        if (s->file)
-            fclose(s->file);
-        return -1;
-    }
-    if (pthread_mutex_init(&s->mutex, NULL)) {
-        fclose(s->file);
-        return -1;
-    }
-    if (pthread_cond_init(&s->ready, NULL)) {
-        pthread_mutex_destroy(&s->mutex);
-        fclose(s->file);
-        return -1;
-    }
-    if (pthread_create(&s->thread, NULL, storage_worker, s)) {
-        pthread_cond_destroy(&s->ready);
-        pthread_mutex_destroy(&s->mutex);
-        fclose(s->file);
-        return -1;
-    }
+    if (open_log(s) || pthread_mutex_init(&s->mutex, NULL))
+        goto close_file;
+    if (pthread_cond_init(&s->ready, NULL))
+        goto destroy_mutex;
+    if (pthread_create(&s->thread, NULL, storage_worker, s))
+        goto destroy_cond;
     return 0;
+destroy_cond:
+    pthread_cond_destroy(&s->ready);
+destroy_mutex:
+    pthread_mutex_destroy(&s->mutex);
+close_file:
+    if (s->file)
+        fclose(s->file);
+    return -1;
 }
 void storage_enqueue(storage_t *s, const sample_t *sample) {
     pthread_mutex_lock(&s->mutex);

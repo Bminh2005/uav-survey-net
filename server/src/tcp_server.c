@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <openssl/crypto.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,9 +104,7 @@ static int enqueue(server_t *s, client_t *c, uint8_t type, uint32_t seq, const u
 }
 static void error_reply(server_t *s, client_t *c, uint32_t seq, int code, const char *msg) {
     uint8_t p[258];
-    size_t n = strlen(msg);
-    if (n > 255)
-        n = 255;
+    size_t n = strnlen(msg, 255);
     put_u16(p, (uint16_t)code);
     p[2] = (uint8_t)n;
     memcpy(p + 3, msg, n);
@@ -113,9 +112,7 @@ static void error_reply(server_t *s, client_t *c, uint32_t seq, int code, const 
 }
 static void event_users(server_t *s, uint16_t code, const char *msg) {
     uint8_t p[266];
-    size_t n = strlen(msg);
-    if (n > 255)
-        n = 255;
+    size_t n = strnlen(msg, 255);
     put_u16(p, code);
     put_u64(p + 2, wall_ms());
     p[10] = (uint8_t)n;
@@ -252,9 +249,7 @@ static void authenticate(server_t *s, client_t *c, uint32_t seq, const uint8_t *
         c->dead = 1;
         return;
     }
-    unsigned diff = 0;
-    for (int i = 0; i < 32; i++)
-        diff |= expected[i] ^ p[2 + p[1] + i];
+    int diff = CRYPTO_memcmp(expected, p + 2 + p[1], sizeof(expected));
     uint8_t response[18] = {0};
     if (!account || diff || (p[0] == 1 && s->uav >= 0)) {
         put_u16(response, ERR_AUTH);
@@ -292,10 +287,8 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         return;
     }
     if (type == PING || type == PONG) {
-        if (n) {
-            error_reply(s, c, seq, ERR_BAD_FRAME, "heartbeat payload");
-            return;
-        }
+        if (n)
+            goto bad_payload;
         if (type == PING)
             enqueue(s, c, PONG, seq, NULL, 0);
         else if (seq && seq == c->ping_seq && seq != c->acked_ping) {
@@ -309,10 +302,8 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
             error_reply(s, c, seq, ERR_UNAUTHORIZED, "UAV may only ACK/PONG");
             return;
         }
-        if (n != 7) {
-            error_reply(s, c, seq, ERR_BAD_FRAME, "ACK payload");
-            return;
-        }
+        if (n != 7)
+            goto bad_payload;
         for (int i = 0; i < PENDING_MAX; i++) {
             pending_t *r = &s->pending[i];
             if (r->used && r->wire_seq == get_u32(p + 3) && seq == r->wire_seq && r->type == p[2]) {
@@ -336,10 +327,8 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         return;
     }
     if (type == SUBSCRIBE) {
-        if (n != 5 || get_u32(p) != 1 || p[4] > 20) {
-            error_reply(s, c, seq, ERR_BAD_FRAME, "uav_id=1 rate=0..20");
-            return;
-        }
+        if (n != 5 || get_u32(p) != 1 || p[4] > 20)
+            goto bad_payload;
         c->subscribed = 1;
         c->rate = p[4];
         c->last_push = 0;
@@ -347,16 +336,13 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
     }
     if (type == UNSUBSCRIBE) {
         if (n)
-            error_reply(s, c, seq, ERR_BAD_FRAME, "empty payload required");
-        else
-            c->subscribed = 0;
+            goto bad_payload;
+        c->subscribed = 0;
         return;
     }
     if (type == GET_STATUS) {
-        if (n) {
-            error_reply(s, c, seq, ERR_BAD_FRAME, "empty payload required");
-            return;
-        }
+        if (n)
+            goto bad_payload;
         uint8_t response[55] = {0};
         put_u16(response, s->uav >= 0 && s->have_sample ? OK : ERR_UAV_OFFLINE);
         if (s->have_sample) {
@@ -368,10 +354,8 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         return;
     }
     if (type == GET_HISTORY) {
-        if (n != 20 || get_u64(p) > get_u64(p + 8) || get_u32(p + 16) == 0) {
-            error_reply(s, c, seq, ERR_BAD_FRAME, "history range/count");
-            return;
-        }
+        if (n != 20 || get_u64(p) > get_u64(p + 8) || get_u32(p + 16) == 0)
+            goto bad_payload;
         uint8_t response[4 + 52 * 64] = {0};
         uint16_t count = 0;
         uint32_t remaining = get_u32(p + 16);
@@ -400,17 +384,16 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         return;
     }
     error_reply(s, c, seq, ERR_UNKNOWN_TYPE, "unknown opcode");
+    return;
+bad_payload:
+    error_reply(s, c, seq, ERR_BAD_FRAME, "invalid payload");
 }
 /** @brief Receive once, then extract every complete length-prefixed frame. */
 static void read_client(server_t *s, client_t *c) {
     ssize_t n = recv(c->fd, c->in + c->inlen, IN_CAP - c->inlen, 0);
-    if (n < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+    if (n <= 0) {
+        if (!n || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
             c->dead = 1;
-        return;
-    }
-    if (!n) {
-        c->dead = 1;
         return;
     }
     c->inlen += (size_t)n;
@@ -439,13 +422,9 @@ static void write_client(server_t *s, client_t *c) {
     if (!c->outlen)
         return;
     ssize_t n = send(c->fd, c->out, c->outlen, MSG_NOSIGNAL);
-    if (n < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+    if (n <= 0) {
+        if (!n || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
             c->dead = 1;
-        return;
-    }
-    if (!n) {
-        c->dead = 1;
         return;
     }
     c->outlen -= (size_t)n;
@@ -622,19 +601,18 @@ static int bind_socket(int type, int port) {
     if (fd < 0)
         return -1;
     int one = 1;
-    if (type == SOCK_STREAM && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one))) {
-        close(fd);
-        return -1;
-    }
+    if (type == SOCK_STREAM && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)))
+        goto fail;
     struct sockaddr_in addr = {.sin_family = AF_INET,
                                .sin_port = htons((uint16_t)port),
                                .sin_addr = {.s_addr = INADDR_ANY}};
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
-        (type == SOCK_STREAM && listen(fd, 128))) {
-        close(fd);
-        return -1;
-    }
+        (type == SOCK_STREAM && listen(fd, 128)))
+        goto fail;
     return fd;
+fail:
+    close(fd);
+    return -1;
 }
 /** @brief Own all network state in one thread; drain and join storage on shutdown. */
 int server_run(const char *path) {
