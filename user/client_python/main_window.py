@@ -534,6 +534,39 @@ class MainWindow(QMainWindow):
         self._update_dpad_button_labels()
         vbox.addWidget(dpad_box)
 
+        # Hàng 5: Lập & gửi hành trình nhiều điểm (CMD_WAYPOINT 0x15)
+        mission_box = QGroupBox("Hành Trình Nhiều Điểm (CMD_WAYPOINT 0x15)")
+        mission_row = QHBoxLayout(mission_box)
+        mission_row.setSpacing(6)
+
+        self.plan_mission_btn = QPushButton("Lập hành trình (0/50)")
+        self.plan_mission_btn.setCheckable(True)
+        self.plan_mission_btn.setToolTip(
+            "Bật để click chọn lần lượt nhiều điểm trên Radar (tối đa 50 điểm)"
+        )
+        self.plan_mission_btn.setStyleSheet(
+            "QPushButton:checked { background-color: #0284c7; border-color: #7dd3fc; color: white; }"
+        )
+        self.plan_mission_btn.toggled.connect(self._on_plan_mission_toggled)
+        mission_row.addWidget(self.plan_mission_btn, stretch=2)
+
+        self.undo_wp_btn = QPushButton("Xóa 1 điểm")
+        self.undo_wp_btn.clicked.connect(self.on_undo_waypoint_clicked)
+        mission_row.addWidget(self.undo_wp_btn)
+
+        self.clear_wp_btn = QPushButton("Xóa hết")
+        self.clear_wp_btn.clicked.connect(self.on_clear_waypoints_clicked)
+        mission_row.addWidget(self.clear_wp_btn)
+
+        self.send_mission_btn = QPushButton("Gửi hành trình")
+        self.send_mission_btn.setStyleSheet(
+            "QPushButton:enabled { background-color: #0369a1; border-color: #38bdf8; color: white; }"
+        )
+        self.send_mission_btn.clicked.connect(self.on_send_mission_clicked)
+        mission_row.addWidget(self.send_mission_btn, stretch=1)
+
+        vbox.addWidget(mission_box)
+
         return group
 
     def _update_dpad_button_labels(self) -> None:
@@ -589,6 +622,7 @@ class MainWindow(QMainWindow):
             self.btn_alt_down,
         ):
             btn.setEnabled(authenticated)
+        self._refresh_mission_controls()
 
     def _update_battery_style(self, percent: int, battery_mv: int, low_flag: bool) -> None:
         self.battery_bar.setValue(percent)
@@ -773,12 +807,17 @@ class MainWindow(QMainWindow):
     def on_land_clicked(self) -> None:
         if self.is_authenticated and self.tcp_worker is not None:
             self.map_widget.set_target_point(None)
+            self.map_widget.set_waypoints([])
+            self.waypoints.clear()
+            self._refresh_mission_controls()
             self.tcp_worker.send_land()
 
     def on_rtl_clicked(self) -> None:
         if self.is_authenticated and self.tcp_worker is not None:
             self.map_widget.set_target_point(None)
             self.map_widget.set_waypoints([])
+            self.waypoints.clear()
+            self._refresh_mission_controls()
             self.tcp_worker.send_rtl()
 
     def on_set_mode_clicked(self, mode: SetModeValue) -> None:
@@ -822,16 +861,79 @@ class MainWindow(QMainWindow):
             self.target_alt_cm = max(1, min(1_000_000, int(round(self.target_alt_cm + d_alt_cm))))
         target_alt_cm = max(1, self.target_alt_cm)
 
+        self.map_widget.set_waypoints([])
         self.map_widget.set_target_point((target_lat_e7, target_lon_e7))
         self.tcp_worker.send_goto(target_lat_e7, target_lon_e7, target_alt_cm)
+
+    def _refresh_mission_controls(self) -> None:
+        count = len(self.waypoints)
+        if self.plan_mission_btn.isChecked():
+            self.plan_mission_btn.setText(f"Đang chọn trên Radar ({count}/{MAX_WAYPOINTS})")
+        else:
+            self.plan_mission_btn.setText(f"Lập hành trình ({count}/{MAX_WAYPOINTS})")
+        self.undo_wp_btn.setEnabled(count > 0)
+        self.clear_wp_btn.setEnabled(count > 0)
+        self.send_mission_btn.setEnabled(self.is_authenticated and count > 0)
+
+    def _on_plan_mission_toggled(self, checked: bool) -> None:
+        self._refresh_mission_controls()
+        if checked:
+            self.map_widget.set_target_point(None)
+            self.append_log("[Hành trình] Đã bật chế độ chọn điểm: click lên Radar để thêm Waypoint.")
+
+    def on_undo_waypoint_clicked(self) -> None:
+        if self.waypoints:
+            self.waypoints.pop()
+            self.map_widget.set_waypoints(self.waypoints)
+            self._refresh_mission_controls()
+            self.append_log(f"[Hành trình] Đã xóa điểm cuối (còn {len(self.waypoints)} điểm).")
+
+    def on_clear_waypoints_clicked(self) -> None:
+        self.waypoints.clear()
+        self.map_widget.set_waypoints([])
+        self._refresh_mission_controls()
+        self.append_log("[Hành trình] Đã xóa toàn bộ danh sách điểm.")
+
+    def on_send_mission_clicked(self) -> None:
+        if not self.is_authenticated or self.tcp_worker is None or not self.waypoints:
+            return
+        if self.plan_mission_btn.isChecked():
+            self.plan_mission_btn.setChecked(False)
+        self.send_mission_waypoints(self.waypoints)
 
     def _on_map_coordinate_clicked(self, lat_e7: int, lon_e7: int) -> None:
         dx_cm, dy_cm = e7_to_cm(
             lat_e7, lon_e7, self.map_widget.home_lat_e7, self.map_widget.home_lon_e7
         )
+        if self.plan_mission_btn.isChecked():
+            if len(self.waypoints) >= MAX_WAYPOINTS:
+                QMessageBox.warning(
+                    self,
+                    "Giới hạn hành trình",
+                    f"Tối đa {MAX_WAYPOINTS} điểm Waypoint trong 1 lần gửi!",
+                )
+                return
+            alt_cm = max(10, self.target_alt_cm)
+            wp = WaypointItem(
+                lat_e7=lat_e7,
+                lon_e7=lon_e7,
+                alt_cm=alt_cm,
+                hold_ms=0,
+                action=0,
+                radius_cm=2,
+            )
+            self.waypoints.append(wp)
+            self.map_widget.set_waypoints(self.waypoints)
+            self._refresh_mission_controls()
+            self.append_log(
+                f"[Hành trình] +WP#{len(self.waypoints)}: X={dx_cm:+.0f}cm, Y={dy_cm:+.0f}cm, Alt={alt_cm}cm"
+            )
+            return
+
         self.append_log(f"[Radar] Chọn điểm đích CMD_GOTO: X={dx_cm:+.0f}cm, Y={dy_cm:+.0f}cm")
         if self.is_authenticated and self.tcp_worker is not None:
             alt_cm = max(10, self.target_alt_cm)
+            self.map_widget.set_waypoints([])
             self.map_widget.set_target_point((lat_e7, lon_e7))
             self.tcp_worker.send_goto(lat_e7, lon_e7, alt_cm)
 
@@ -844,6 +946,7 @@ class MainWindow(QMainWindow):
         self.waypoints = list(waypoints)
         self.map_widget.set_target_point(None)
         self.map_widget.set_waypoints(self.waypoints)
+        self._refresh_mission_controls()
         self.tcp_worker.send_waypoints(self.waypoints)
 
     # ==================================================================
