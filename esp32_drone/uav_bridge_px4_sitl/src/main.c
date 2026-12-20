@@ -186,7 +186,7 @@ static void handle_msg(const frame_hdr_t *h, const uint8_t *p)
 
     case MT_CMD_TAKEOFF:
     {
-        if (!(mav_get_state()->flags & 1)) { send_cmd_ack(h, 12); break; }
+        if (!(mav_get_state()->flags & 1) || !mav_is_landed()) { send_cmd_ack(h, 12); break; }
         /* Match CONFIG_UAV_TAKEOFF_CM=50 in current ESP32 firmware. */
         mav_send_takeoff(50);
         send_cmd_ack(h, 0);
@@ -203,7 +203,7 @@ static void handle_msg(const frame_hdr_t *h, const uint8_t *p)
         break;
 
     case MT_CMD_ARM:
-        if (mav_get_state()->alt_cm > 8) { send_cmd_ack(h, 12); break; }
+        if (!mav_is_landed()) { send_cmd_ack(h, 12); break; }
         mav_send_hold_mode(); /* đảm bảo không ở MISSION mode */
         mav_send_heartbeat(); /* refresh gcs_connection_lost ngay trước arm */
         mav_send_arm(!(mav_get_state()->flags & 1)); /* ESP32 ARM toggles. */

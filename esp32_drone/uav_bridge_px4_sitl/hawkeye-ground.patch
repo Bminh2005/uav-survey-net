@@ -1,0 +1,102 @@
+diff --git a/src/mavlink_receiver.c b/src/mavlink_receiver.c
+index 48b4ceb..bc2d657 100644
+--- a/src/mavlink_receiver.c
++++ b/src/mavlink_receiver.c
+@@ -97,7 +97,9 @@ static void request_telemetry(mavlink_receiver_t *recv) {
+                       MAVLINK_MSG_ID_ATTITUDE_QUATERNION, STREAM_INTERVAL_US);
+     send_command_long(recv, MAV_CMD_SET_MESSAGE_INTERVAL,
+                       MAVLINK_MSG_ID_GLOBAL_POSITION_INT, STREAM_INTERVAL_US);
+-    printf("Requested HOME_POSITION + attitude/position streams from system %u\n", recv->sysid);
++    send_command_long(recv, MAV_CMD_SET_MESSAGE_INTERVAL,
++                      MAVLINK_MSG_ID_EXTENDED_SYS_STATE, 200000.0f);
++    printf("Requested HOME_POSITION + pose + landed-state streams from system %u\n", recv->sysid);
+ }
+ 
+ static double get_wall_time(void) {
+@@ -207,6 +209,7 @@ void mavlink_receiver_poll(mavlink_receiver_t *recv) {
+                         mavlink_heartbeat_t hb;
+                         mavlink_msg_heartbeat_decode(&msg, &hb);
+                         recv->mav_type = hb.type;
++                        recv->armed = (hb.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) != 0;
+                         if (!recv->connected) {
+                             recv->connected = true;
+                             recv->sysid = msg.sysid;
+@@ -232,6 +235,14 @@ void mavlink_receiver_poll(mavlink_receiver_t *recv) {
+                         break;
+                     }
+ 
++                    case MAVLINK_MSG_ID_EXTENDED_SYS_STATE: {
++                        mavlink_extended_sys_state_t ext;
++                        mavlink_msg_extended_sys_state_decode(&msg, &ext);
++                        recv->landed_valid = ext.landed_state != MAV_LANDED_STATE_UNDEFINED;
++                        recv->landed = ext.landed_state == MAV_LANDED_STATE_ON_GROUND;
++                        break;
++                    }
++
+                     case MAVLINK_MSG_ID_HIL_STATE_QUATERNION: {
+                         mavlink_hil_state_quaternion_t hil;
+                         mavlink_msg_hil_state_quaternion_decode(&msg, &hil);
+@@ -242,7 +253,21 @@ void mavlink_receiver_poll(mavlink_receiver_t *recv) {
+                         recv->state.quaternion[3] = hil.attitude_quaternion[3];
+                         recv->state.lat = hil.lat;
+                         recv->state.lon = hil.lon;
++                        recv->last_hil_time = get_wall_time();
+                         recv->state.alt = hil.alt;
++                        // SIH pose is ground truth. Estimated MSL/home must not displace
++                        // the rendered floor. Calibrate only while disarmed and landed.
++                        if (recv->landed_valid && recv->landed && !recv->armed) {
++                            if (!recv->hil_ground_valid)
++                                printf("SIH ground datum: %.3f m MSL\n", hil.alt * 1e-3);
++                            recv->hil_ground_alt = hil.alt;
++                            recv->hil_ground_valid = true;
++                        }
++                        recv->state.relative_alt_valid = recv->hil_ground_valid;
++                        if (recv->hil_ground_valid) {
++                            int32_t height = hil.alt - recv->hil_ground_alt;
++                            recv->state.relative_alt = (recv->landed_valid && recv->landed) || height < 0 ? 0 : height;
++                        }
+                         recv->state.vx = hil.vx;
+                         recv->state.vy = hil.vy;
+                         recv->state.vz = hil.vz;
+@@ -263,8 +288,9 @@ void mavlink_receiver_poll(mavlink_receiver_t *recv) {
+                     // Standard PX4 telemetry (real vehicle and non-SIH SITL). Orientation
+                     // and position arrive in separate messages; both write the same
+                     // recv->state fields as the HIL path, so the renderer is unchanged. A
+-                    // given vehicle sends either the HIL message or these, never both.
++                    // SIH can send both: while ground truth is fresh it owns the renderer.
+                     case MAVLINK_MSG_ID_ATTITUDE_QUATERNION: {
++                        if (recv->last_hil_time > 0 && get_wall_time() - recv->last_hil_time < 2.0) break;
+                         mavlink_attitude_quaternion_t att;
+                         mavlink_msg_attitude_quaternion_decode(&msg, &att);
+                         // MAVLink q1..q4 are w,x,y,z — matching hil_state_t.quaternion order.
+@@ -279,6 +305,7 @@ void mavlink_receiver_poll(mavlink_receiver_t *recv) {
+                     }
+ 
+                     case MAVLINK_MSG_ID_GLOBAL_POSITION_INT: {
++                        if (recv->last_hil_time > 0 && get_wall_time() - recv->last_hil_time < 2.0) break;
+                         mavlink_global_position_int_t gpi;
+                         mavlink_msg_global_position_int_decode(&msg, &gpi);
+                         recv->state.lat = gpi.lat;   // degE7
+@@ -310,6 +337,8 @@ void mavlink_receiver_poll(mavlink_receiver_t *recv) {
+             recv->connected = false;
+             recv->state.valid = false;
+             recv->home.valid = false;
++            recv->last_hil_time = 0;
++            recv->landed_valid = false;
+             recv->sender_known = false;
+             printf("Disconnected from system %u\n", recv->sysid);
+         }
+diff --git a/src/mavlink_receiver.h b/src/mavlink_receiver.h
+index 2d3dc79..4f5ef30 100644
+--- a/src/mavlink_receiver.h
++++ b/src/mavlink_receiver.h
+@@ -41,6 +41,9 @@ typedef struct {
+     bool debug;
+     uint8_t sysid;
+     uint8_t mav_type;            // MAV_TYPE from heartbeat
++    double last_hil_time;
++    bool landed_valid, landed, armed, hil_ground_valid;
++    int32_t hil_ground_alt;
+     double last_msg_time;        // wall-clock time of last received message
+     hil_state_t state;
+     home_position_t home;

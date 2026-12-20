@@ -1054,6 +1054,13 @@
       banner.textContent = t.flight_mode_label || `${t.flight_mode}: UNKNOWN`;
       banner.className = "mode-strip";
     }
+    if (state.selectedBranch === 2 && t.flight_mode === 2 && state.targetPoint && armed) {
+      const [east, north] = e7ToCm(state.targetPoint[0], state.targetPoint[1], t.lat_e7, t.lon_e7);
+      const distance = Math.hypot(east, north);
+      banner.textContent = distance > 50 || Math.abs(t.alt_cm - state.targetAltCm) > 35
+        ? `HOLD — đang tới đích · còn ${(distance / 100).toFixed(2)} m ngang`
+        : "HOLD — giữ vị trí đích";
+    }
     drawRadar();
   }
 
@@ -1415,7 +1422,11 @@
 
   el("armBtn").addEventListener("click", () => apiPost("/api/cmd/arm").catch((e) => appendLog(`[Lỗi] ${e.message}`)));
   el("takeoffBtn").addEventListener("click", () => {
+    state.targetPoint = null;
+    state.waypoints = [];
+    refreshMissionControls();
     state.targetAltCm = Math.max(10, state.currentAltCm);
+    drawRadar();
     apiPost("/api/cmd/takeoff").catch((e) => appendLog(`[Lỗi] ${e.message}`));
   });
   el("landBtn").addEventListener("click", () => {
@@ -1456,9 +1467,11 @@
 
   function sendNudge(dxEastCm, dyNorthCm, dAltCm) {
     if (!state.authenticated || !positionSourceReady()) return;
-    if (state.selectedBranch === 2 && !state.targetPoint)
-      state.targetAltCm = Math.max(1, state.currentAltCm);
-    const base = state.targetPoint || [state.uavLatE7, state.uavLonE7];
+    const sim = state.selectedBranch === 2;
+    // Simulation nudges are relative to measured position, never an old/rejected goal.
+    if (sim) state.targetAltCm = Math.max(1, state.uavAltCm);
+    const base = sim ? [state.uavLatE7, state.uavLonE7]
+      : state.targetPoint || [state.uavLatE7, state.uavLonE7];
     const [tLat, tLon] = cmToE7(dxEastCm, dyNorthCm, base[0], base[1]);
     if (dAltCm !== 0) {
       state.targetAltCm = Math.max(1, Math.min(1000000, Math.round(state.targetAltCm + dAltCm)));
@@ -1539,8 +1552,8 @@
     const m = getRadarMetrics();
     if (Math.hypot(sx - m.cx, sy - m.cy) > m.radiusPx) return;
     const scale = m.radiusPx / Math.max(state.radarRangeCm, 5.0);
-    if (state.selectedBranch === 2 && !state.targetPoint)
-      state.targetAltCm = Math.max(1, state.currentAltCm);
+    if (state.selectedBranch === 2)
+      state.targetAltCm = Math.max(1, state.uavAltCm);
     const dxCm = (sx - m.cx) / scale;
     const dyCm = (m.cy - sy) / scale;
     const [latE7, lonE7] = cmToE7(dxCm, dyCm, state.homeLatE7, state.homeLonE7);
@@ -1636,6 +1649,10 @@
   evtSrc.addEventListener("ack", (e) => {
     const a = JSON.parse(e.data);
     appendLog(`[${branchName(a.branch)} RX <- ACK] ${a.cmd_name} (seq=${a.cmd_seq}) -> ${a.status_label}`);
+    if (a.cmd_type === 0x13 && a.status !== 0 && (a.branch || 1) === state.selectedBranch) {
+      state.targetPoint = null;
+      drawRadar();
+    }
   });
 
   evtSrc.addEventListener("status", (e) => {

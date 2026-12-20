@@ -71,6 +71,7 @@ int mav_init(const char *host, const char *port)
 
 int mav_fd(void) { return g_fd; }
 const telemetry_state_t *mav_get_state(void) { return &g_state; }
+int mav_is_landed(void) { return g_landed_state == MAV_LANDED_STATE_ON_GROUND; }
 
 static void mav_send_message(const mavlink_message_t *m)
 {
@@ -278,6 +279,7 @@ int mav_send_goto(int32_t lat_e7, int32_t lon_e7, int32_t alt_cm)
         g_state.yaw_cdeg * (3.14159265f / 18000.0f),
         lat_e7, lon_e7, g_home_msl_mm / 1000.0f + alt_cm / 100.0f);
     g_goto_result = -1;
+    fprintf(stderr, "[mav] GOTO lat=%d lon=%d relative_alt=%dcm\n", lat_e7, lon_e7, alt_cm);
     mav_send_message(&m);
     return 0;
 }
