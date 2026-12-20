@@ -11,6 +11,7 @@ typedef struct {
 typedef struct {
     int tcp_port, udp_port, ping_ms, timeout_ms, auth_ms, command_ms;
     char accounts[512], log[512];
+    char real_uav[32], sim_uav[32];
 } config_t;
 int config_load(const char *path, config_t *c);
 int accounts_load(const char *path, account_t *accounts, size_t *count);

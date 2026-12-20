@@ -32,8 +32,8 @@ typedef struct
     int32_t alt_cm;
     int16_t roll_cdeg;
     int16_t pitch_cdeg;
-    int16_t yaw_cdeg;
-    int16_t heading_cdeg;
+    uint16_t yaw_cdeg;
+    uint16_t heading_cdeg;
     int16_t ground_speed_cm_s;
     uint16_t battery_mv;
     uint8_t flight_mode;
@@ -57,7 +57,8 @@ void mav_send_arm(int arm);
 void mav_send_takeoff(int32_t alt_cm);
 void mav_send_land(void);
 void mav_send_rtl(void);
-void mav_send_goto(int32_t lat_e7, int32_t lon_e7, int32_t alt_cm);
+int mav_send_goto(int32_t lat_e7, int32_t lon_e7, int32_t alt_cm);
+int mav_goto_result(void);
 void mav_send_set_mode(uint8_t mode);
 void mav_send_waypoint(int idx, int total, int32_t lat_e7, int32_t lon_e7,
                        int32_t alt_cm, uint16_t hold_ms);

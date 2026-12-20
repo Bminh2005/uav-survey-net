@@ -29,6 +29,8 @@ enum {
     GET_HISTORY,
     HISTORY_RES,
     EVENT = 0x50,
+    BRANCH_MESSAGE = 0x60, /* USER-only: branch (1=real,2=sim), opcode, original payload */
+    ROUTED_COMMAND = 0x61, /* USER-only: target mask (real=1, sim=2, both=3), opcode, payload */
     ERROR_MSG = 0x7f
 };
 enum {

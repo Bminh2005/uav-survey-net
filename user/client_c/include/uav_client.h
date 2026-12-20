@@ -33,6 +33,9 @@ typedef struct {
     void (*on_error)(void *ud, const uav_error_msg_t *err);
     void (*on_command_sent)(void *ud, const char *desc);
     void (*on_log)(void *ud, const char *msg);
+    /* Opt in to SUBSCRIBE id=0: source 1=ESP32, 2=PX4; inner payload remains v1. */
+    void (*on_branch_message)(void *ud, uint8_t branch, uint8_t type,
+                              const uint8_t *payload, uint32_t size);
 } uav_client_callbacks_t;
 
 typedef struct {
@@ -57,6 +60,11 @@ UAV_API void          uav_client_stop(uav_client_t *client);
 UAV_API int           uav_client_wait(uav_client_t *client, uint32_t timeout_ms);
 UAV_API int           uav_client_is_running(uav_client_t *client);
 UAV_API void          uav_client_destroy(uav_client_t *client);
+
+/* Explicit per-command routing: targets 1=real, 2=simulation, 3=both.
+ * This envelope is removed by the server; firmware wire format is unchanged. */
+UAV_API uint32_t uav_client_send_targeted(uav_client_t *client, uint8_t targets,
+                                         uint8_t type, const uint8_t *payload, uint32_t size);
 
 /* Thread-safe command APIs (tra ve seq > 0 khi thanh cong, 0 neu loi) */
 UAV_API uint32_t uav_client_send_arm(uav_client_t *client);

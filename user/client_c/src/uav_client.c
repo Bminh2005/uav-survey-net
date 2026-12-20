@@ -494,6 +494,19 @@ static void client_thread_fn(void *arg) {
             }
 
             switch (rx_hdr.msg_type) {
+                case UAV_OP_BRANCH_MESSAGE:
+                    if (rx_hdr.payload_len >= 2 && rx_buf[0] >= 1 && rx_buf[0] <= 2 &&
+                        c->cbs.on_branch_message) {
+                        if (rx_buf[1] == UAV_OP_TELEMETRY_PUSH && rx_hdr.payload_len == 54) {
+                            last_telem_ms = now_ms;
+                            if (telem_timed_out && c->cbs.on_telemetry_timeout)
+                                c->cbs.on_telemetry_timeout(c->cbs.user_data, 0);
+                            telem_timed_out = 0;
+                        }
+                        c->cbs.on_branch_message(c->cbs.user_data, rx_buf[0], rx_buf[1],
+                                                 rx_buf + 2, rx_hdr.payload_len - 2);
+                    }
+                    break;
                 case UAV_OP_TELEMETRY_PUSH: {
                     uav_telemetry_t telem;
                     if (rx_hdr.payload_len == UAV_TELEMETRY_SIZE &&
@@ -673,7 +686,7 @@ uav_client_t *uav_client_create(
     copy_cstr(c->device_id, sizeof(c->device_id), cfg->device_id ? cfg->device_id : "operator");
     copy_cstr(c->password, sizeof(c->password), cfg->password ? cfg->password : "");
     copy_cstr(c->salt_hex, sizeof(c->salt_hex), cfg->salt_hex ? cfg->salt_hex : UAV_DEFAULT_SALT_HEX);
-    c->uav_id = cfg->uav_id ? cfg->uav_id : 1u;
+    c->uav_id = cfg->uav_id ? cfg->uav_id : (cbs && cbs->on_branch_message ? 0u : 1u);
     c->rate_hz = cfg->rate_hz;
     c->connect_timeout_ms = cfg->connect_timeout_ms ? cfg->connect_timeout_ms : 5000u;
     c->telemetry_timeout_ms = cfg->telemetry_timeout_ms ? cfg->telemetry_timeout_ms : 3000u;
@@ -793,6 +806,24 @@ void uav_client_destroy(uav_client_t *c) {
 /* ================================================================== */
 /* Public thread-safe command APIs                                    */
 /* ================================================================== */
+
+uint32_t uav_client_send_targeted(uav_client_t *c, uint8_t targets, uint8_t type,
+                                  const uint8_t *payload, uint32_t size) {
+    uint8_t routed[2 + 2 + UAV_MAX_WAYPOINTS * UAV_WAYPOINT_SIZE];
+    char desc[192];
+    uint32_t seq;
+    if (!c || targets < 1 || targets > 3 || type < UAV_OP_CMD_TAKEOFF ||
+        type > UAV_OP_CMD_SET_MODE || size > sizeof(routed) - 2 || (size && !payload))
+        return 0;
+    routed[0] = targets;
+    routed[1] = type;
+    if (size) memcpy(routed + 2, payload, size);
+    seq = next_seq(c);
+    snprintf(desc, sizeof(desc), "[TX -> TCP] %s | seq=%u | targets=%s",
+             uav_proto_opcode_name(type), (unsigned)seq,
+             targets == 1 ? "REAL" : targets == 2 ? "SIM" : "REAL+SIM");
+    return queue_push_frame(c, UAV_OP_ROUTED_COMMAND, seq, routed, size + 2, desc) == 0 ? seq : 0;
+}
 
 uint32_t uav_client_send_arm(uav_client_t *c) {
     uint32_t seq;

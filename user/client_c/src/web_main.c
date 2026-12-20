@@ -410,11 +410,25 @@ static void cb_connection_closed(void *ud, const char *reason) {
     sse_broadcast("closed", json);
 }
 
-static void cb_telemetry(void *ud, const uav_telemetry_t *telem) {
+/* Add source identity without changing any firmware payload layout. */
+static void broadcast_branch(const char *event, uint8_t branch, const char *json) {
+    size_t cap = strlen(json) + 32;
+    char *tagged = malloc(cap);
+    if (!tagged) return;
+    snprintf(tagged, cap, "{\"branch\":%u,%s", (unsigned)branch, json + 1);
+    sse_broadcast(event, tagged);
+    free(tagged);
+}
+
+static void cb_telemetry_source(void *ud, uint8_t branch, const uav_telemetry_t *telem) {
     char json[768];
     if (!is_current_session(ud) || !telem) return;
     format_telemetry_json(telem, json, sizeof(json));
-    sse_broadcast("telemetry", json);
+    broadcast_branch("telemetry", branch, json);
+}
+
+static void cb_telemetry(void *ud, const uav_telemetry_t *telem) {
+    cb_telemetry_source(ud, 1, telem);
 }
 
 static void cb_telemetry_timeout(void *ud, int timed_out) {
@@ -424,7 +438,7 @@ static void cb_telemetry_timeout(void *ud, int timed_out) {
     sse_broadcast("timeout", json);
 }
 
-static void cb_cmd_ack(void *ud, const uav_cmd_ack_t *ack) {
+static void cb_cmd_ack_source(void *ud, uint8_t branch, const uav_cmd_ack_t *ack) {
     char lbl_esc[256];
     char op_esc[32];
     char json[384];
@@ -441,10 +455,14 @@ static void cb_cmd_ack(void *ud, const uav_cmd_ack_t *ack) {
         op_esc,
         (unsigned)ack->cmd_seq
     );
-    sse_broadcast("ack", json);
+    broadcast_branch("ack", branch, json);
 }
 
-static void cb_status(void *ud, const uav_status_res_t *st) {
+static void cb_cmd_ack(void *ud, const uav_cmd_ack_t *ack) {
+    cb_cmd_ack_source(ud, 1, ack);
+}
+
+static void cb_status_source(void *ud, uint8_t branch, const uav_status_res_t *st) {
     char lbl_esc[256];
     char telem_json[768];
     char json[1152];
@@ -460,10 +478,14 @@ static void cb_status(void *ud, const uav_status_res_t *st) {
         (unsigned)st->mode,
         telem_json
     );
-    sse_broadcast("status", json);
+    broadcast_branch("status", branch, json);
 }
 
-static void cb_history(void *ud, uint16_t status, const uav_telemetry_t *samples, uint32_t count) {
+static void cb_status(void *ud, const uav_status_res_t *st) {
+    cb_status_source(ud, 1, st);
+}
+
+static void cb_history_source(void *ud, uint8_t branch, uint16_t status, const uav_telemetry_t *samples, uint32_t count) {
     char lbl_esc[256];
     size_t cap;
     char *json;
@@ -503,11 +525,15 @@ static void cb_history(void *ud, uint16_t status, const uav_telemetry_t *samples
         );
     }
     snprintf(json + pos, cap - pos, "]}");
-    sse_broadcast("history", json);
+    broadcast_branch("history", branch, json);
     free(json);
 }
 
-static void cb_event(void *ud, const uav_event_t *ev) {
+static void cb_history(void *ud, uint16_t status, const uav_telemetry_t *samples, uint32_t count) {
+    cb_history_source(ud, 1, status, samples, count);
+}
+
+static void cb_event_source(void *ud, uint8_t branch, const uav_event_t *ev) {
     char lbl_esc[256];
     char msg_esc[512];
     char json[900];
@@ -523,10 +549,14 @@ static void cb_event(void *ud, const uav_event_t *ev) {
         (unsigned long long)ev->timestamp_ms,
         msg_esc
     );
-    sse_broadcast("uav_event", json);
+    broadcast_branch("uav_event", branch, json);
 }
 
-static void cb_error(void *ud, const uav_error_msg_t *err) {
+static void cb_event(void *ud, const uav_event_t *ev) {
+    cb_event_source(ud, 1, ev);
+}
+
+static void cb_error_source(void *ud, uint8_t branch, const uav_error_msg_t *err) {
     char lbl_esc[256];
     char msg_esc[512];
     char json[850];
@@ -541,7 +571,11 @@ static void cb_error(void *ud, const uav_error_msg_t *err) {
         lbl_esc,
         msg_esc
     );
-    sse_broadcast("uav_error", json);
+    broadcast_branch("uav_error", branch, json);
+}
+
+static void cb_error(void *ud, const uav_error_msg_t *err) {
+    cb_error_source(ud, 1, err);
 }
 
 static void cb_command_sent(void *ud, const char *desc) {
@@ -560,6 +594,31 @@ static void cb_log(void *ud, const char *msg) {
     json_escape(msg, msg_esc, sizeof(msg_esc));
     snprintf(json, sizeof(json), "{\"msg\":\"%s\"}", msg_esc);
     sse_broadcast("log", json);
+}
+
+static void cb_branch_message(void *ud, uint8_t branch, uint8_t type,
+                              const uint8_t *p, uint32_t n) {
+    if (!is_current_session(ud)) return;
+    if (type == UAV_OP_TELEMETRY_PUSH && n == UAV_TELEMETRY_SIZE) {
+        uav_telemetry_t t;
+        if (!uav_proto_unpack_telemetry(p, &t)) cb_telemetry_source(ud, branch, &t);
+    } else if (type == UAV_OP_CMD_ACK) {
+        uav_cmd_ack_t a;
+        if (!uav_proto_unpack_cmd_ack(p, n, &a)) cb_cmd_ack_source(ud, branch, &a);
+    } else if (type == UAV_OP_STATUS_RES) {
+        uav_status_res_t st;
+        if (!uav_proto_unpack_status_res(p, n, &st)) cb_status_source(ud, branch, &st);
+    } else if (type == UAV_OP_HISTORY_RES) {
+        uav_telemetry_t samples[64]; uint16_t status, count;
+        if (!uav_proto_unpack_history_res(p, n, &status, &count, samples, 64))
+            cb_history_source(ud, branch, status, samples, count);
+    } else if (type == UAV_OP_EVENT) {
+        uav_event_t ev;
+        if (!uav_proto_unpack_event(p, n, &ev)) cb_event_source(ud, branch, &ev);
+    } else if (type == UAV_OP_ERROR) {
+        uav_error_msg_t err;
+        if (!uav_proto_unpack_error(p, n, &err)) cb_error_source(ud, branch, &err);
+    }
 }
 
 /* ================================================================== */
@@ -700,68 +759,65 @@ static int serve_index_html(uav_sock_t sock) {
 }
 
 static uint32_t dispatch_simple_cmd(const char *path, const char *body, size_t body_len, int *out_bad_req) {
-    uint32_t seq = 0u;
+    uint32_t seq = 0;
+    uint8_t type = 0, targets = 2;
+    uint8_t payload[2 + UAV_MAX_WAYPOINTS * UAV_WAYPOINT_SIZE];
+    size_t size = 0;
+    const char *value = json_find_value_in_range(body, body + body_len, "targets");
     *out_bad_req = 0;
-
-    uav_mutex_lock(&g_state_mu);
-    if (!g_client || !g_authenticated) {
-        uav_mutex_unlock(&g_state_mu);
-        return 0u;
+    /* Missing target defaults to SIM; malformed targets must never enable REAL. */
+    if (value) {
+        const char *tail = value < body + body_len ? skip_ws(value + 1, body + body_len) : value;
+        if (value >= body + body_len || *value < '1' || *value > '3' ||
+            tail >= body + body_len || (*tail != ',' && *tail != '}')) {
+            *out_bad_req = 1;
+            return 0;
+        }
+        targets = (uint8_t)(*value - '0');
     }
-
-    if (strcmp(path, "/api/cmd/arm") == 0) {
-        seq = uav_client_send_arm(g_client);
-    } else if (strcmp(path, "/api/cmd/takeoff") == 0) {
-        seq = uav_client_send_takeoff(g_client);
-    } else if (strcmp(path, "/api/cmd/land") == 0) {
-        seq = uav_client_send_land(g_client);
-    } else if (strcmp(path, "/api/cmd/rtl") == 0) {
-        seq = uav_client_send_rtl(g_client);
-    } else if (strcmp(path, "/api/cmd/status") == 0) {
-        seq = uav_client_send_get_status(g_client);
-    } else if (strcmp(path, "/api/cmd/set_mode") == 0) {
+    uav_mutex_lock(&g_state_mu);
+    if (!g_client || !g_authenticated) goto done;
+    if (!strcmp(path, "/api/cmd/arm")) type = UAV_OP_CMD_ARM;
+    else if (!strcmp(path, "/api/cmd/takeoff")) type = UAV_OP_CMD_TAKEOFF;
+    else if (!strcmp(path, "/api/cmd/land")) type = UAV_OP_CMD_LAND;
+    else if (!strcmp(path, "/api/cmd/rtl")) type = UAV_OP_CMD_RTL;
+    else if (!strcmp(path, "/api/cmd/status")) seq = uav_client_send_get_status(g_client);
+    else if (!strcmp(path, "/api/cmd/set_mode")) {
         int64_t mode = -1;
-        if (json_get_i64_range(body, body + body_len, "mode", &mode) != 0 || mode < 0 || mode > 2) {
+        if (json_get_i64_range(body, body + body_len, "mode", &mode) || mode < 0 || mode > 2)
             *out_bad_req = 1;
-        } else {
-            seq = uav_client_send_set_mode(g_client, (uint8_t)mode);
-        }
-    } else if (strcmp(path, "/api/cmd/goto") == 0) {
-        int64_t lat = 0, lon = 0, alt = 0;
-        if (json_get_i64_range(body, body + body_len, "lat_e7", &lat) != 0 ||
-            json_get_i64_range(body, body + body_len, "lon_e7", &lon) != 0 ||
-            json_get_i64_range(body, body + body_len, "alt_cm", &alt) != 0) {
+        else { type = UAV_OP_CMD_SET_MODE; size = 1; uav_proto_pack_set_mode((uint8_t)mode, payload); }
+    } else if (!strcmp(path, "/api/cmd/goto")) {
+        int64_t lat, lon, alt;
+        if (json_get_i64_range(body, body + body_len, "lat_e7", &lat) ||
+            json_get_i64_range(body, body + body_len, "lon_e7", &lon) ||
+            json_get_i64_range(body, body + body_len, "alt_cm", &alt) ||
+            lat < -900000000 || lat > 900000000 || lon < -1800000000 || lon > 1800000000 ||
+            alt < 0 || alt > 1000000 ||
+            uav_proto_pack_goto((int32_t)lat, (int32_t)lon, (int32_t)alt, payload))
             *out_bad_req = 1;
-        } else {
-            seq = uav_client_send_goto(g_client, (int32_t)lat, (int32_t)lon, (int32_t)alt);
-            if (seq == 0u) *out_bad_req = 1;
-        }
-    } else if (strcmp(path, "/api/cmd/waypoints") == 0) {
+        else { type = UAV_OP_CMD_GOTO; size = UAV_CMD_GOTO_SIZE; }
+    } else if (!strcmp(path, "/api/cmd/waypoints")) {
         uav_waypoint_t items[UAV_MAX_WAYPOINTS];
         uint16_t count = 0;
-        if (json_parse_waypoints(body, body_len, items, &count) != 0) {
+        if (json_parse_waypoints(body, body_len, items, &count) ||
+            uav_proto_pack_waypoints(items, count, payload, sizeof(payload), &size))
             *out_bad_req = 1;
-        } else {
-            seq = uav_client_send_waypoints(g_client, items, count);
-            if (seq == 0u) *out_bad_req = 1;
-        }
-    } else if (strcmp(path, "/api/cmd/history") == 0) {
+        else type = UAV_OP_CMD_WAYPOINT;
+    } else if (!strcmp(path, "/api/cmd/history")) {
         int64_t from_ms = 0, to_ms = 0, max_samples = 50;
         json_get_i64_range(body, body + body_len, "from_ms", &from_ms);
-        if (json_get_i64_range(body, body + body_len, "to_ms", &to_ms) != 0) {
-            *out_bad_req = 1;
-        } else {
+        if (json_get_i64_range(body, body + body_len, "to_ms", &to_ms)) *out_bad_req = 1;
+        else {
             json_get_i64_range(body, body + body_len, "max_samples", &max_samples);
             if (from_ms < 0) from_ms = 0;
-            if (to_ms < from_ms || max_samples <= 0) {
-                *out_bad_req = 1;
-            } else {
-                seq = uav_client_send_get_history(
-                    g_client, (uint64_t)from_ms, (uint64_t)to_ms, (uint32_t)max_samples
-                );
-            }
+            if (to_ms < from_ms || max_samples <= 0) *out_bad_req = 1;
+            else seq = uav_client_send_get_history(g_client, (uint64_t)from_ms, (uint64_t)to_ms, (uint32_t)max_samples);
         }
-    }
+    } else *out_bad_req = 1;
+    if (type && !*out_bad_req)
+        seq = uav_client_send_targeted(g_client, targets, type, payload, (uint32_t)size);
+done:
     uav_mutex_unlock(&g_state_mu);
     return seq;
 }
@@ -918,7 +974,7 @@ static void handle_http_client(void *arg) {
             cfg.device_id = user;
             cfg.password = pass;
             cfg.salt_hex = UAV_DEFAULT_SALT_HEX;
-            cfg.uav_id = 1u;
+            cfg.uav_id = 0u; /* Tagged real + simulation streams. */
             cfg.connect_timeout_ms = 5000u;
             cfg.telemetry_timeout_ms = 3000u;
             cfg.tcp_port = (uint16_t)port;
@@ -937,6 +993,7 @@ static void handle_http_client(void *arg) {
             cbs.on_error = cb_error;
             cbs.on_command_sent = cb_command_sent;
             cbs.on_log = cb_log;
+            cbs.on_branch_message = cb_branch_message;
 
             cl = uav_client_create(&cfg, &cbs);
             g_client = cl;

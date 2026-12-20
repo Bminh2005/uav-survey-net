@@ -22,35 +22,41 @@
 #define PENDING_MAX 256
 
 typedef struct {
-    int fd, dead, role, failures, subscribed, rate;
+    int fd, dead, role, failures, subscribed, rate, branch, subscription;
     uint8_t nonce[16], token[16], *in, *out;
     size_t inlen, outlen;
-    uint64_t accepted, last_pong, next_ping, last_push;
+    uint64_t accepted, last_pong, next_ping;
+    uint64_t last_push[2];
     uint32_t ping_seq, acked_ping;
     struct in_addr ip;
     char id[32];
 } client_t;
 typedef struct {
-    int used, owner;
+    int used, owner, branch;
     uint32_t wire_seq, user_seq;
     uint8_t type;
     uint64_t expires;
 } pending_t;
 typedef struct {
-    int ep, listen_fd, udp_fd, uav;
-    uint32_t next_seq, last_udp;
-    int have_seq, have_sample;
+    int client, have_seq, have_sample;
+    uint32_t last_udp;
     uint8_t last_flags;
     uint64_t last_telem;
+    sample_t ring[RING_CAP];
+    size_t ring_head, ring_count;
+    storage_t storage;
+} drone_t;
+
+typedef struct {
+    int ep, listen_fd, udp_fd;
+    uint32_t next_seq;
     unsigned long lost, bad_udp;
+    drone_t drones[2];
     config_t cfg;
     account_t accounts[ACCOUNT_MAX];
     size_t account_count;
     client_t clients[CLIENT_MAX];
     pending_t pending[PENDING_MAX];
-    sample_t ring[RING_CAP];
-    size_t ring_head, ring_count;
-    storage_t storage;
 } server_t;
 
 static uint64_t now_ms(void) {
@@ -110,17 +116,30 @@ static void error_reply(server_t *s, client_t *c, uint32_t seq, int code, const 
     memcpy(p + 3, msg, n);
     enqueue(s, c, ERROR_MSG, seq, p, (uint32_t)n + 3);
 }
-static void event_users(server_t *s, uint16_t code, const char *msg) {
+/* Dual-stream clients opt in with SUBSCRIBE uav_id=0. MCU frames stay v1. */
+static void branch_reply(server_t *s, client_t *c, int branch, uint8_t type,
+                         uint32_t seq, const uint8_t *p, uint32_t n) {
+    if (c->subscription < 0) {
+        uint8_t tagged[2 + 4 + 52 * 64];
+        if (n > sizeof(tagged) - 2) { c->dead = 1; return; }
+        tagged[0] = (uint8_t)(branch + 1);
+        tagged[1] = type;
+        if (n) memcpy(tagged + 2, p, n);
+        enqueue(s, c, BRANCH_MESSAGE, seq, tagged, n + 2);
+    } else if (c->subscription == branch)
+        enqueue(s, c, type, seq, p, n);
+}
+static void event_users(server_t *s, int branch, uint16_t code, const char *msg) {
     uint8_t p[266];
     size_t n = strnlen(msg, 255);
     put_u16(p, code);
     put_u64(p + 2, wall_ms());
     p[10] = (uint8_t)n;
     memcpy(p + 11, msg, n);
-    fprintf(stderr, "[event %u] %s\n", code, msg);
+    fprintf(stderr, "[event %u %s] %s\n", code, branch ? "sim" : "real", msg);
     for (int i = 0; i < CLIENT_MAX; i++)
         if (s->clients[i].fd >= 0 && s->clients[i].role == 2)
-            enqueue(s, &s->clients[i], EVENT, 0, p, (uint32_t)n + 11);
+            branch_reply(s, &s->clients[i], branch, EVENT, 0, p, (uint32_t)n + 11);
 }
 static void ack_user(server_t *s, pending_t *r, const uint8_t *ack, int status) {
     if (r->owner >= 0) {
@@ -134,7 +153,7 @@ static void ack_user(server_t *s, pending_t *r, const uint8_t *ack, int status) 
                 p[2] = r->type;
             }
             put_u32(p + 3, r->user_seq);
-            enqueue(s, c, CMD_ACK, r->user_seq, p, 7);
+            branch_reply(s, c, r->branch, CMD_ACK, r->user_seq, p, 7);
         }
     }
     r->used = 0;
@@ -150,12 +169,13 @@ static void disconnect_client(server_t *s, int idx) {
     c->fd = -1;
     c->in = NULL;
     c->out = NULL;
-    if (idx == s->uav) {
-        s->uav = -1;
-        s->have_seq = 0;
-        event_users(s, 1, "UAV_OFFLINE");
+    if (c->role == 1) {
+        drone_t *d = &s->drones[c->branch];
+        d->client = -1;
+        d->have_seq = d->have_sample = 0;
+        event_users(s, c->branch, 1, "UAV_OFFLINE");
         for (int i = 0; i < PENDING_MAX; i++)
-            if (s->pending[i].used)
+            if (s->pending[i].used && s->pending[i].branch == c->branch)
                 ack_user(s, &s->pending[i], NULL, ERR_UAV_OFFLINE);
     }
     for (int i = 0; i < PENDING_MAX; i++)
@@ -195,12 +215,13 @@ static int command_valid(uint8_t type, const uint8_t *p, uint32_t n) {
     return ERR_UNKNOWN_TYPE;
 }
 /** @brief Remap User sequences so concurrent clients cannot receive each other's ACK. */
-static int forward_command(server_t *s, int owner, uint8_t type, uint32_t seq, const uint8_t *p,
+static int forward_command(server_t *s, int branch, int owner, uint8_t type, uint32_t seq, const uint8_t *p,
                            uint32_t n) {
-    if (s->uav < 0 || s->clients[s->uav].dead)
+    drone_t *d = &s->drones[branch];
+    if (d->client < 0 || s->clients[d->client].dead)
         return ERR_UAV_OFFLINE;
-    if (s->have_sample && (s->last_flags & 4) && type != CMD_RTL) {
-        sample_t *last = &s->ring[(s->ring_head + s->ring_count - 1) % RING_CAP];
+    if (d->have_sample && (d->last_flags & 4) && type != CMD_RTL) {
+        sample_t *last = &d->ring[(d->ring_head + d->ring_count - 1) % RING_CAP];
         int landed = last->data[32] == 6 && get_u32(last->data + 16) == 0;
         if (!(landed && type == CMD_ARM))
             return ERR_BUSY;
@@ -218,11 +239,12 @@ static int forward_command(server_t *s, int owner, uint8_t type, uint32_t seq, c
         wire = ++s->next_seq;
     *r = (pending_t){.used = 1,
                      .owner = owner,
+                     .branch = branch,
                      .wire_seq = wire,
                      .user_seq = seq,
                      .type = type,
                      .expires = now_ms() + (uint64_t)s->cfg.command_ms};
-    if (enqueue(s, &s->clients[s->uav], type, wire, p, n)) {
+    if (enqueue(s, &s->clients[d->client], type, wire, p, n)) {
         r->used = 0;
         return ERR_UAV_OFFLINE;
     }
@@ -251,7 +273,9 @@ static void authenticate(server_t *s, client_t *c, uint32_t seq, const uint8_t *
     }
     int diff = CRYPTO_memcmp(expected, p + 2 + p[1], sizeof(expected));
     uint8_t response[18] = {0};
-    if (!account || diff || (p[0] == 1 && s->uav >= 0)) {
+    int branch = !strcmp(id, s->cfg.real_uav) ? 0 : !strcmp(id, s->cfg.sim_uav) ? 1 : -1;
+    if (!account || diff || (p[0] == 1 &&
+        (branch < 0 || s->drones[branch].client >= 0))) {
         put_u16(response, ERR_AUTH);
         enqueue(s, c, AUTH_RES, seq, response, 2);
         if (++c->failures >= 3)
@@ -269,11 +293,12 @@ static void authenticate(server_t *s, client_t *c, uint32_t seq, const uint8_t *
     memcpy(response + 2, c->token, 16);
     enqueue(s, c, AUTH_RES, seq, response, 18);
     if (c->role == 1) {
-        s->uav = (int)(c - s->clients);
-        s->have_seq = 0;
-        s->have_sample = 0;
-        s->last_flags = 0;
-        event_users(s, 2, "UAV_ONLINE");
+        c->branch = branch;
+        drone_t *d = &s->drones[branch];
+        d->client = (int)(c - s->clients);
+        d->have_seq = d->have_sample = 0;
+        d->last_flags = 0;
+        event_users(s, branch, 2, "UAV_ONLINE");
     }
     fprintf(stderr, "[auth] role=%d id=%s\n", c->role, c->id);
 }
@@ -306,7 +331,7 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
             goto bad_payload;
         for (int i = 0; i < PENDING_MAX; i++) {
             pending_t *r = &s->pending[i];
-            if (r->used && r->wire_seq == get_u32(p + 3) && seq == r->wire_seq && r->type == p[2]) {
+            if (r->used && r->branch == c->branch && r->wire_seq == get_u32(p + 3) && seq == r->wire_seq && r->type == p[2]) {
                 ack_user(s, r, p, 0);
                 return;
             }
@@ -314,12 +339,31 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         error_reply(s, c, seq, ERR_BAD_FRAME, "unknown ACK sequence");
         return;
     }
+    /* PREPARATION ROUTING BEGIN: removable when commands must always target both. */
+    /* Target is carried by EACH command, never inferred from subscriptions or availability. */
+    unsigned targets = 2; /* Legacy/unwrapped commands are simulation-only. */
+    if (type == ROUTED_COMMAND) {
+        if (n < 2 || p[0] < 1 || p[0] > 3 || p[1] < CMD_TAKEOFF || p[1] > CMD_SET_MODE)
+            goto bad_payload;
+        targets = p[0];
+        type = p[1];
+        p += 2;
+        n -= 2;
+    }
+    /* PREPARATION ROUTING END */
     if (type >= CMD_TAKEOFF && type <= CMD_SET_MODE) {
         int rc = command_valid(type, p, n);
-        if (!rc)
-            rc = forward_command(s, (int)(c - s->clients), type, seq, p, n);
-        if (rc)
-            error_reply(s, c, seq, rc, "command rejected");
+        if (rc) { error_reply(s, c, seq, rc, "command rejected"); return; }
+        /* Strip the User envelope: real ESP32 receives its unchanged v1 command. */
+        for (int branch = 0; branch < 2; branch++) {
+            if (!(targets & (1u << branch))) continue;
+            rc = forward_command(s, branch, (int)(c - s->clients), type, seq, p, n);
+            if (rc) {
+                pending_t failed = {.owner = (int)(c - s->clients), .branch = branch,
+                                    .user_seq = seq, .type = type};
+                ack_user(s, &failed, NULL, rc);
+            }
+        }
         return;
     }
     if (type == CMD_ACK || type == TELEMETRY) {
@@ -327,11 +371,12 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         return;
     }
     if (type == SUBSCRIBE) {
-        if (n != 5 || get_u32(p) != 1 || p[4] > 20)
+        if (n != 5 || get_u32(p) > 2 || p[4] > 20)
             goto bad_payload;
         c->subscribed = 1;
         c->rate = p[4];
-        c->last_push = 0;
+        c->subscription = (int)get_u32(p) - 1;
+        c->last_push[0] = c->last_push[1] = 0;
         return;
     }
     if (type == UNSUBSCRIBE) {
@@ -343,44 +388,50 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
     if (type == GET_STATUS) {
         if (n)
             goto bad_payload;
-        uint8_t response[55] = {0};
-        put_u16(response, s->uav >= 0 && s->have_sample ? OK : ERR_UAV_OFFLINE);
-        if (s->have_sample) {
-            size_t i = (s->ring_head + s->ring_count - 1) % RING_CAP;
-            memcpy(response + 2, s->ring[i].data, 52);
-            response[54] = s->ring[i].data[32];
+        for (int branch = 0; branch < 2; branch++) {
+            drone_t *d = &s->drones[branch];
+            uint8_t response[55] = {0};
+            put_u16(response, d->client >= 0 && d->have_sample ? OK : ERR_UAV_OFFLINE);
+            if (d->have_sample) {
+                size_t i = (d->ring_head + d->ring_count - 1) % RING_CAP;
+                memcpy(response + 2, d->ring[i].data, 52);
+                response[54] = d->ring[i].data[32];
+            }
+            branch_reply(s, c, branch, STATUS_RES, seq, response, 55);
         }
-        enqueue(s, c, STATUS_RES, seq, response, 55);
         return;
     }
     if (type == GET_HISTORY) {
         if (n != 20 || get_u64(p) > get_u64(p + 8) || get_u32(p + 16) == 0)
             goto bad_payload;
-        uint8_t response[4 + 52 * 64] = {0};
-        uint16_t count = 0;
-        uint32_t remaining = get_u32(p + 16);
-        if (remaining > RING_CAP)
-            remaining = RING_CAP;
-        for (size_t i = 0; i < s->ring_count && remaining; i++) {
-            sample_t *sample = &s->ring[(s->ring_head + i) % RING_CAP];
-            uint64_t stamp = get_u64(sample->data);
-            if (stamp < get_u64(p) || stamp > get_u64(p + 8))
-                continue;
-            memcpy(response + 4 + 52 * count, sample->data, 52);
-            count++;
-            remaining--;
-            if (count == 64) {
-                put_u16(response + 2, count);
-                enqueue(s, c, HISTORY_RES, seq, response, 4 + 52 * count);
-                count = 0;
+        for (int branch = 0; branch < 2; branch++) {
+            drone_t *d = &s->drones[branch];
+            uint8_t response[4 + 52 * 64] = {0};
+            uint16_t count = 0;
+            uint32_t remaining = get_u32(p + 16);
+            if (remaining > RING_CAP)
+                remaining = RING_CAP;
+            for (size_t i = 0; i < d->ring_count && remaining; i++) {
+                sample_t *sample = &d->ring[(d->ring_head + i) % RING_CAP];
+                uint64_t stamp = get_u64(sample->data);
+                if (stamp < get_u64(p) || stamp > get_u64(p + 8))
+                    continue;
+                memcpy(response + 4 + 52 * count, sample->data, 52);
+                count++;
+                remaining--;
+                if (count == 64) {
+                    put_u16(response + 2, count);
+                    branch_reply(s, c, branch, HISTORY_RES, seq, response, 4 + 52 * count);
+                    count = 0;
+                }
             }
+            if (count) {
+                put_u16(response + 2, count);
+                branch_reply(s, c, branch, HISTORY_RES, seq, response, 4 + 52 * count);
+            }
+            put_u16(response + 2, 0);
+            branch_reply(s, c, branch, HISTORY_RES, seq, response, 4);
         }
-        if (count) {
-            put_u16(response + 2, count);
-            enqueue(s, c, HISTORY_RES, seq, response, 4 + 52 * count);
-        }
-        put_u16(response + 2, 0);
-        enqueue(s, c, HISTORY_RES, seq, response, 4);
         return;
     }
     error_reply(s, c, seq, ERR_UNKNOWN_TYPE, "unknown opcode");
@@ -502,54 +553,60 @@ static void receive_udp(server_t *s) {
             break;
         }
         if (n != (ssize_t)sizeof(packet) || frame_validate(packet) || packet[3] != TELEMETRY ||
-            get_u32(packet + 8) != 68 || s->uav < 0) {
+            get_u32(packet + 8) != 68) {
             s->bad_udp++;
             continue;
         }
-        client_t *uav = &s->clients[s->uav];
+        int branch;
+        client_t *uav = NULL;
+        for (branch = 0; branch < 2; branch++) {
+            int idx = s->drones[branch].client;
+            if (idx >= 0 && !s->clients[idx].dead &&
+                src.sin_addr.s_addr == s->clients[idx].ip.s_addr &&
+                !memcmp(packet + 12, s->clients[idx].token, 16)) {
+                uav = &s->clients[idx]; break;
+            }
+        }
         uint8_t *p = packet + 28;
-        if (uav->dead || src.sin_addr.s_addr != uav->ip.s_addr ||
-            memcmp(packet + 12, uav->token, 16) || !telemetry_valid(p)) {
+        if (!uav || !telemetry_valid(p)) { s->bad_udp++; continue; }
+        drone_t *d = &s->drones[branch];
+        uint32_t seq = get_u32(packet + 4), delta = seq - d->last_udp;
+        if (d->have_seq && (delta == 0 || delta >= 0x80000000u)) {
             s->bad_udp++;
             continue;
         }
-        uint32_t seq = get_u32(packet + 4), delta = seq - s->last_udp;
-        if (s->have_seq && (delta == 0 || delta >= 0x80000000u)) {
-            s->bad_udp++;
-            continue;
-        }
-        if (s->have_seq && delta > 1) {
+        if (d->have_seq && delta > 1) {
             s->lost += delta - 1;
             fprintf(stderr, "[udp] lost=%u total=%lu\n", delta - 1, s->lost);
         }
-        s->last_udp = seq;
-        s->have_seq = 1;
-        s->have_sample = 1;
-        s->last_telem = now_ms();
+        d->last_udp = seq;
+        d->have_seq = 1;
+        d->have_sample = 1;
+        d->last_telem = now_ms();
         sample_t sample = {.seq = seq};
         memcpy(sample.data, p, 52);
-        if (s->ring_count == RING_CAP) {
-            s->ring_head = (s->ring_head + 1) % RING_CAP;
-            s->ring_count--;
+        if (d->ring_count == RING_CAP) {
+            d->ring_head = (d->ring_head + 1) % RING_CAP;
+            d->ring_count--;
         }
-        s->ring[(s->ring_head + s->ring_count) % RING_CAP] = sample;
-        s->ring_count++;
-        storage_enqueue(&s->storage, &sample);
+        d->ring[(d->ring_head + d->ring_count) % RING_CAP] = sample;
+        d->ring_count++;
+        storage_enqueue(&d->storage, &sample);
         for (int i = 0; i < CLIENT_MAX; i++) {
             client_t *c = &s->clients[i];
             if (c->fd >= 0 && c->role == 2 && c->subscribed &&
-                (!c->rate || !c->last_push ||
-                 s->last_telem - c->last_push >= 1000u / (unsigned)c->rate)) {
-                enqueue(s, c, TELEMETRY_PUSH, seq, p, 52);
-                c->last_push = s->last_telem;
+                (!c->rate || !c->last_push[branch] ||
+                 d->last_telem - c->last_push[branch] >= 1000u / (unsigned)c->rate)) {
+                branch_reply(s, c, branch, TELEMETRY_PUSH, seq, p, 52);
+                c->last_push[branch] = d->last_telem;
             }
         }
         /* Report flags supplied by the UAV; the server does not fly the drone. */
-        if ((p[33] & 8) && !(s->last_flags & 8))
-            event_users(s, 3, "LOW_BATTERY");
-        if ((p[33] & 4) && !(s->last_flags & 4))
-            event_users(s, 4, "RTL_ACTIVE");
-        s->last_flags = p[33];
+        if ((p[33] & 8) && !(d->last_flags & 8))
+            event_users(s, branch, 3, "LOW_BATTERY");
+        if ((p[33] & 4) && !(d->last_flags & 4))
+            event_users(s, branch, 4, "RTL_ACTIVE");
+        d->last_flags = p[33];
     }
 }
 /** @brief Apply monotonic deadlines and return milliseconds to the next timer. */
@@ -590,9 +647,12 @@ static uint64_t timers(server_t *s) {
             else if (s->pending[i].expires < next)
                 next = s->pending[i].expires;
         }
-    if (s->uav >= 0 && s->have_sample && now - s->last_telem >= (uint64_t)s->cfg.timeout_ms) {
-        s->have_sample = 0;
-        event_users(s, 5, "TELEMETRY_STALE");
+    for (int branch = 0; branch < 2; branch++) {
+        drone_t *d = &s->drones[branch];
+        if (d->client >= 0 && d->have_sample && now - d->last_telem >= (uint64_t)s->cfg.timeout_ms) {
+            d->have_sample = 0;
+            event_users(s, branch, 5, "TELEMETRY_STALE");
+        }
     }
     return next > now ? next - now : 0;
 }
@@ -619,7 +679,8 @@ int server_run(const char *path) {
     server_t *s = calloc(1, sizeof(*s));
     if (!s)
         return 1;
-    s->ep = s->listen_fd = s->udp_fd = s->uav = -1;
+    s->ep = s->listen_fd = s->udp_fd = -1;
+    s->drones[0].client = s->drones[1].client = -1;
     int result = 1, storage_started = 0;
     for (int i = 0; i < CLIENT_MAX; i++)
         s->clients[i].fd = -1;
@@ -629,11 +690,13 @@ int server_run(const char *path) {
                 path);
         goto cleanup;
     }
-    if (storage_start(&s->storage, s->cfg.log)) {
-        perror("storage");
-        goto cleanup;
+    for (int branch = 0; branch < 2; branch++) {
+        char log[512];
+        if (snprintf(log, sizeof(log), "%s%s", s->cfg.log, branch ? ".sim" : "") >= (int)sizeof(log))
+            goto cleanup;
+        if (storage_start(&s->drones[branch].storage, log)) { perror("storage"); goto cleanup; }
+        storage_started++;
     }
-    storage_started = 1;
     s->listen_fd = bind_socket(SOCK_STREAM, s->cfg.tcp_port);
     s->udp_fd = bind_socket(SOCK_DGRAM, s->cfg.udp_port);
     s->ep = epoll_create1(EPOLL_CLOEXEC);
@@ -659,7 +722,8 @@ int server_run(const char *path) {
                 fprintf(stderr, "[reload] rejected invalid configuration\n");
             else {
                 if (cfg.tcp_port != s->cfg.tcp_port || cfg.udp_port != s->cfg.udp_port ||
-                    strcmp(cfg.log, s->cfg.log) || strcmp(cfg.accounts, s->cfg.accounts))
+                    strcmp(cfg.log, s->cfg.log) || strcmp(cfg.accounts, s->cfg.accounts) ||
+                    strcmp(cfg.real_uav, s->cfg.real_uav) || strcmp(cfg.sim_uav, s->cfg.sim_uav))
                     fprintf(stderr, "[reload] ports/log/accounts require restart; timer "
                                     "settings reloaded\n");
                 s->cfg.ping_ms = cfg.ping_ms;
@@ -719,8 +783,8 @@ cleanup:
         close(s->udp_fd);
     if (s->ep >= 0)
         close(s->ep);
-    if (storage_started && storage_stop(&s->storage))
-        result = 1;
+    for (int branch = 0; branch < storage_started; branch++)
+        if (storage_stop(&s->drones[branch].storage)) result = 1;
     fprintf(stderr, "[server] stopped lost=%lu bad_udp=%lu\n", s->lost, s->bad_udp);
     free(s);
     return result;

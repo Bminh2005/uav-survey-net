@@ -49,6 +49,8 @@ int config_load(const char *path, config_t *c) {
                     .command_ms = 5000};
     strcpy(c->accounts, "config/accounts.txt");
     strcpy(c->log, "telemetry_log.csv");
+    strcpy(c->real_uav, "uav01");
+    strcpy(c->sim_uav, "uav01-sim");
     FILE *f = fopen(path, "r");
     if (!f)
         return -1;
@@ -72,6 +74,11 @@ int config_load(const char *path, config_t *c) {
             strcpy(c->log, value);
             continue;
         }
+        if (!strcmp(key, "real_uav") || !strcmp(key, "sim_uav")) {
+            if (strlen(value) > 31) goto done;
+            strcpy(!strcmp(key, "real_uav") ? c->real_uav : c->sim_uav, value);
+            continue;
+        }
         char *end;
         errno = 0;
         long n = strtol(value, &end, 10);
@@ -85,7 +92,7 @@ int config_load(const char *path, config_t *c) {
         *fields[i] = (int)n;
     }
     result = ferror(f) || c->tcp_port > 65535 || c->udp_port > 65535 ||
-             c->timeout_ms <= c->ping_ms ? -1 : 0;
+             c->timeout_ms <= c->ping_ms || !strcmp(c->real_uav, c->sim_uav) ? -1 : 0;
 done:
     fclose(f);
     return result;

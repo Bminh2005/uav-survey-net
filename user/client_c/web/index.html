@@ -284,6 +284,14 @@
   }
   .hud-chip.left { left: 10px; }
   .hud-chip.right { right: 10px; }
+  .hud-chip select {
+    pointer-events: auto;
+    background: #141B24;
+    color: var(--ink);
+    border: 1px solid #2B3544;
+    border-radius: 4px;
+    padding: 2px 4px;
+  }
   .hud-chip strong { color: var(--ink); font-weight: 600; }
 
   .mission-dock {
@@ -657,6 +665,23 @@
   <main class="cockpit">
     <!-- CỘT TRÁI: Radar Scope làm trọng tâm + Thanh hành trình + Nhật ký -->
     <section class="spatial-col" aria-label="Bản đồ radar và nhật ký">
+      <div class="mission-dock">
+        <label>Nguồn hiển thị <select id="branchSelect">
+          <option value="1">ESP32 thật — uav01</option>
+          <option value="2" selected>PX4 mô phỏng — uav01-sim</option>
+        </select></label>
+        <!-- PREPARATION ROUTING: remove this selector when operation is always simultaneous. -->
+        <label>Gửi lệnh tới <select id="commandTargetsSelect" aria-label="Chế độ gửi lệnh">
+          <option value="2" selected>Chỉ mô phỏng</option>
+          <option value="1">Chỉ thật</option>
+          <option value="3">Đồng thời</option>
+        </select></label>
+        <span id="commandTargetsNote">Lệnh tiếp theo chỉ gửi tới PX4 mô phỏng.</span>
+      </div>
+      <div class="mission-dock" style="flex-wrap:wrap">
+        <span id="realSummary">ESP32 thật: chưa có telemetry</span>
+        <span id="simSummary">PX4 mô phỏng: chưa có telemetry</span>
+      </div>
       <div class="radar-frame">
         <div class="radar-well">
           <canvas id="radarCanvas"></canvas>
@@ -665,7 +690,15 @@
             <span>Cao <strong id="hudAlt">0 cm</strong></span>
           </div>
           <div class="hud-chip right">
-            <span>Phạm vi <strong id="hudRange">15 cm</strong></span>
+            <label>Phạm vi <select id="radarRangeSelect" aria-label="Bán kính radar">
+              <option value="1000">10 m</option>
+              <option value="2500" selected>25 m</option>
+              <option value="5000">50 m</option>
+              <option value="10000">100 m</option>
+              <option value="25000">250 m</option>
+              <option value="50000">500 m</option>
+            </select></label>
+            <span>Bắc ↑ · <strong id="hudRange">25 m</strong></span>
           </div>
         </div>
 
@@ -760,11 +793,11 @@
 
         <div class="step-controls">
           <div class="step-pair">
-            <label for="stepXyInput">Bước ngang (1~5 cm)</label>
+            <label id="stepXyLabel" for="stepXyInput">Bước ngang (1~5 cm)</label>
             <input id="stepXyInput" class="w-step" type="number" min="1" max="5" value="1">
           </div>
           <div class="step-pair">
-            <label for="stepAltInput">Bước cao (1~5 cm)</label>
+            <label id="stepAltLabel" for="stepAltInput">Bước cao (1~5 cm)</label>
             <input id="stepAltInput" class="w-step" type="number" min="1" max="5" value="1">
           </div>
         </div>
@@ -807,6 +840,8 @@
   const MODE_RTL = 3;
 
   const state = {
+    selectedBranch: 2,
+    commandTargets: 2,
     authenticated: false,
     sessionToken: "",
     uavLatE7: 0,
@@ -823,9 +858,18 @@
     targetPoint: null,
     waypoints: [],
     planningMode: false,
-    trail: [[0, 0]],
-    radarRangeCm: 15.0,
+    trail: [],
+    radarRangeCm: 2500,
   };
+
+  const viewKeys = ["uavLatE7", "uavLonE7", "uavAltCm", "uavYawDeg", "currentAltCm",
+    "uavMode", "uavFlags", "homeLatE7", "homeLonE7", "homeLocked", "trail"];
+  const branchViews = [1, 2].map(() => Object.fromEntries(viewKeys.map(k =>
+    [k, k === "trail" ? [] : state[k]])));
+  const branchData = [null, null];
+  const branchSeen = [0, 0];
+  const branchNames = ["ESP32 thật", "PX4 mô phỏng"];
+  const branchName = b => branchNames[(b || 1) - 1];
 
   const el = (id) => document.getElementById(id);
   const logBox = el("logBox");
@@ -839,7 +883,7 @@
     const ss = String(d.getSeconds()).padStart(2, "0");
     const row = document.createElement("div");
     let cls = "log-line";
-    if (msg.includes("[RX <- ACK]") || msg.includes("[Xác thực OK")) cls += " ack";
+    if (msg.includes("RX <- ACK]") || msg.includes("[Xác thực OK")) cls += " ack";
     else if (msg.includes("[TX ->")) cls += " tx";
     else if (msg.includes("[EVENT]") || msg.includes("[CẢNH BÁO]")) cls += " ev";
     else if (msg.includes("[ERROR]") || msg.includes("[Lỗi") || msg.includes("[Mất kết nối")) cls += " err";
@@ -896,16 +940,27 @@
   function clampStep(inputEl) {
     let v = parseInt(inputEl.value, 10);
     if (isNaN(v)) v = 1;
-    return Math.max(1, Math.min(5, v));
+    return Math.max(1, Math.min(Number(inputEl.max) || 5, v));
+  }
+
+  function configureStepInputs() {
+    const sim = state.selectedBranch === 2;
+    for (const id of ["stepXyInput", "stepAltInput"]) {
+      el(id).max = sim ? "500" : "5";
+      el(id).value = sim ? "100" : "1";
+    }
+    el("stepXyLabel").textContent = `Bước ngang (${sim ? "1~500" : "1~5"} cm)`;
+    el("stepAltLabel").textContent = `Bước cao (${sim ? "1~500" : "1~5"} cm)`;
+    updateDpadLabels();
   }
 
   function updateDpadLabels() {
     const xy = clampStep(el("stepXyInput"));
     const alt = clampStep(el("stepAltInput"));
-    el("btnNorth").innerHTML = `▲ Tiến<br>+${xy} cm`;
-    el("btnSouth").innerHTML = `▼ Lùi<br>-${xy} cm`;
-    el("btnWest").innerHTML = `◄ Trái<br>-${xy} cm`;
-    el("btnEast").innerHTML = `► Phải<br>+${xy} cm`;
+    el("btnNorth").innerHTML = `▲ ${state.selectedBranch === 2 ? "Bắc" : "Tiến"}<br>+${xy} cm`;
+    el("btnSouth").innerHTML = `▼ ${state.selectedBranch === 2 ? "Nam" : "Lùi"}<br>-${xy} cm`;
+    el("btnWest").innerHTML = `◄ ${state.selectedBranch === 2 ? "Tây" : "Trái"}<br>-${xy} cm`;
+    el("btnEast").innerHTML = `► ${state.selectedBranch === 2 ? "Đông" : "Phải"}<br>+${xy} cm`;
     el("btnAltUp").innerHTML = `+ Lên<br>+${alt} cm`;
     el("btnAltDown").innerHTML = `- Xuống<br>-${alt} cm`;
   }
@@ -925,36 +980,50 @@
   }
 
   function updateTelemetryUI(t) {
-    state.uavLatE7 = t.lat_e7;
-    state.uavLonE7 = t.lon_e7;
-    state.uavAltCm = t.alt_cm;
-    state.uavYawDeg = (t.yaw_cdeg || 0) / 100.0;
-    if (t.alt_cm > 0) state.currentAltCm = t.alt_cm;
-    state.uavMode = t.flight_mode;
-    state.uavFlags = t.flags;
+    const branch = t.branch || 1;
+    if (branch !== 1 && branch !== 2) return;
+    const view = branchViews[branch - 1];
+    branchData[branch - 1] = t;
+    branchSeen[branch - 1] = Date.now();
+    const validPosition = Boolean(t.flags & FLAG_GPS_FIX) &&
+      Number.isInteger(t.lat_e7) && Math.abs(t.lat_e7) <= 900000000 &&
+      Number.isInteger(t.lon_e7) && Math.abs(t.lon_e7) <= 1800000000;
+    if (validPosition) {
+      view.uavLatE7 = t.lat_e7;
+      view.uavLonE7 = t.lon_e7;
+    }
+    view.uavAltCm = t.alt_cm;
+    if (Number.isFinite(t.yaw_cdeg) && t.yaw_cdeg >= 0 && t.yaw_cdeg < 36000)
+      view.uavYawDeg = t.yaw_cdeg / 100.0;
+    if (t.alt_cm > 0) view.currentAltCm = t.alt_cm;
+    view.uavMode = t.flight_mode;
+    view.uavFlags = t.flags;
 
-    if (!state.homeLocked) {
-      if ((t.flags & FLAG_GPS_FIX) && (t.lat_e7 !== 0 || t.lon_e7 !== 0)) {
-        state.homeLatE7 = t.lat_e7;
-        state.homeLonE7 = t.lon_e7;
-        state.trail = [[t.lat_e7, t.lon_e7]];
-      }
-      state.homeLocked = true;
+    // Lock the origin only after a valid fix; never move it with GPS noise.
+    if (validPosition && !view.homeLocked) {
+      view.homeLatE7 = t.lat_e7;
+      view.homeLonE7 = t.lon_e7;
+      view.homeLocked = true;
+      view.trail = [];
     }
 
-    const last = state.trail[state.trail.length - 1];
-    if (!last || last[0] !== t.lat_e7 || last[1] !== t.lon_e7) {
-      state.trail.push([t.lat_e7, t.lon_e7]);
-      if (state.trail.length > 400) state.trail.shift();
+    const last = view.trail[view.trail.length - 1];
+    if (validPosition && (!last || last[0] !== t.lat_e7 || last[1] !== t.lon_e7)) {
+      view.trail.push([t.lat_e7, t.lon_e7]);
+      if (view.trail.length > 400) view.trail.shift();
     }
 
-    const [dxCm, dyCm] = e7ToCm(t.lat_e7, t.lon_e7, state.homeLatE7, state.homeLonE7);
+    if (branch !== state.selectedBranch) return;
+    for (const key of viewKeys) state[key] = view[key];
+    const [dxCm, dyCm] = e7ToCm(state.uavLatE7, state.uavLonE7, state.homeLatE7, state.homeLonE7);
     const xStr = `${dxCm >= 0 ? "+" : ""}${Math.round(dxCm)}`;
     const yStr = `${dyCm >= 0 ? "+" : ""}${Math.round(dyCm)}`;
 
     el("altVal").textContent = `${t.alt_cm} cm (${(t.alt_cm / 100).toFixed(2)}m)`;
     el("speedVal").textContent = `${t.ground_speed_cm_s} cm/s`;
-    el("yawVal").textContent = `${state.uavYawDeg.toFixed(1)}° / ${(t.heading_cdeg / 100).toFixed(1)}°`;
+    const heading = t.heading_cdeg >= 0 && t.heading_cdeg < 36000
+      ? `${(t.heading_cdeg / 100).toFixed(1)}°` : "—";
+    el("yawVal").textContent = `${state.uavYawDeg.toFixed(1)}° / ${heading}`;
     el("rollVal").textContent = `${(t.roll_cdeg / 100).toFixed(1)}°`;
     el("pitchVal").textContent = `${(t.pitch_cdeg / 100).toFixed(1)}°`;
     el("posVal").textContent = `X:${xStr}cm | Y:${yStr}cm`;
@@ -988,10 +1057,51 @@
     drawRadar();
   }
 
+  function updateBranchSummaries() {
+    for (let i = 0; i < 2; i++) {
+      const t = branchData[i];
+      const age = Date.now() - branchSeen[i];
+      el(i ? "simSummary" : "realSummary").textContent = !t
+        ? `${branchNames[i]}: chưa có telemetry`
+        : `${branchNames[i]}: ${age > 3000 ? "MẤT TELEMETRY" : "đang nhận"} · ` +
+          `${(t.alt_cm / 100).toFixed(2)} m · yaw ${(t.yaw_cdeg / 100).toFixed(1)}° · ` +
+          `${t.flags & FLAG_GPS_FIX ? "GPS FIX" : "không có GPS"}`;
+    }
+  }
+
+  el("branchSelect").addEventListener("change", (ev) => {
+    state.selectedBranch = Number(ev.target.value);
+    configureStepInputs();
+    for (const key of viewKeys) state[key] = branchViews[state.selectedBranch - 1][key];
+    state.targetPoint = null;
+    state.waypoints = [];
+    state.targetAltCm = Math.max(1, state.currentAltCm);
+    refreshMissionControls();
+    const t = branchData[state.selectedBranch - 1];
+    if (t) updateTelemetryUI(t);
+    else {
+      el("modeBanner").textContent = `${branchName(state.selectedBranch)}: chưa có telemetry`;
+      for (const id of ["altVal", "speedVal", "yawVal", "rollVal", "pitchVal", "posVal", "hudPos", "hudAlt"])
+        el(id).textContent = "—";
+      el("gpsBadge").textContent = "NO DATA";
+      el("armBadge").textContent = "NO DATA";
+      el("armBadge").classList.remove("armed");
+      el("gpsBadge").className = "chip gps-no";
+      el("armBtnText").textContent = "ARM / DISARM";
+      el("satsBadge").textContent = "Sats: —";
+      el("rssiBadge").textContent = "RSSI: —";
+      el("batFill").style.width = "0%";
+      el("batText").textContent = "Chưa có dữ liệu";
+      el("modeBanner").className = "mode-strip";
+      drawRadar();
+    }
+  });
+  setInterval(updateBranchSummaries, 500);
+
   function getRadarMetrics() {
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(320, rect.width);
-    const h = Math.max(280, rect.height);
+    const w = rect.width || 320;
+    const h = rect.height || 280;
     const cx = w / 2.0;
     const cy = h / 2.0;
     const radiusPx = Math.min(w, h) * 0.39;
@@ -1021,17 +1131,7 @@
     ctx.fillRect(0, 0, m.w, m.h);
 
     const [uavDx, uavDy] = e7ToCm(state.uavLatE7, state.uavLonE7, state.homeLatE7, state.homeLonE7);
-    let maxDist = Math.hypot(uavDx, uavDy);
-    if (state.targetPoint) {
-      const [tx, ty] = e7ToCm(state.targetPoint[0], state.targetPoint[1], state.homeLatE7, state.homeLonE7);
-      maxDist = Math.max(maxDist, Math.hypot(tx, ty));
-    }
-    for (const wp of state.waypoints) {
-      const [wx, wy] = e7ToCm(wp.lat_e7, wp.lon_e7, state.homeLatE7, state.homeLonE7);
-      maxDist = Math.max(maxDist, Math.hypot(wx, wy));
-    }
-    state.radarRangeCm = Math.max(15.0, Math.ceil((maxDist + 3.0) / 15.0) * 15.0);
-    el("hudRange").textContent = `${Math.round(state.radarRangeCm)} cm`;
+    el("hudRange").textContent = `${state.radarRangeCm / 100} m`;
 
     // Vạch chia góc 45° mảnh quanh vòng ngoài
     ctx.strokeStyle = "#1E2631";
@@ -1055,7 +1155,7 @@
       ctx.arc(m.cx, m.cy, r, 0, Math.PI * 2);
       ctx.stroke();
       ctx.fillStyle = "#525E70";
-      ctx.fillText(`${Math.round(state.radarRangeCm * frac)} cm`, m.cx + 5, m.cy - r + 12);
+      ctx.fillText(`${(state.radarRangeCm * frac / 100).toFixed(1)} m`, m.cx + 5, m.cy - r + 12);
     }
 
     // Trục N-S, E-W
@@ -1070,10 +1170,22 @@
     // Nhãn 4 hướng gọn
     ctx.fillStyle = "#8A96A8";
     ctx.font = "600 12px Bahnschrift, 'Segoe UI', sans-serif";
-    ctx.fillText("Tiến (Bắc)", m.cx - 28, m.cy - m.radiusPx - 14);
-    ctx.fillText("Lùi (Nam)", m.cx - 25, m.cy + m.radiusPx + 24);
-    ctx.fillText("Phải (Đông)", m.cx + m.radiusPx + 16, m.cy + 4);
-    ctx.fillText("Trái (Tây)", m.cx - m.radiusPx - 72, m.cy + 4);
+    ctx.fillText("Bắc", m.cx - 28, m.cy - m.radiusPx - 14);
+    ctx.fillText("Nam", m.cx - 25, m.cy + m.radiusPx + 24);
+    ctx.fillText("Đông", m.cx + m.radiusPx + 16, m.cy + 4);
+    ctx.fillText("Tây", m.cx - m.radiusPx - 72, m.cy + 4);
+
+    if (!state.homeLocked) {
+      ctx.fillStyle = "#8A96A8";
+      ctx.fillText("Đang chờ vị trí GPS hợp lệ…", m.cx - 100, m.cy);
+      return;
+    }
+
+    // Clip position markers to the radar; zoom out to see distant points.
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(m.cx, m.cy, m.radiusPx, 0, Math.PI * 2);
+    ctx.clip();
 
     // HOME marker
     ctx.fillStyle = "#1E2631";
@@ -1182,9 +1294,44 @@
     ctx.fill();
     ctx.stroke();
     ctx.restore();
+    ctx.restore();
+    if (Math.hypot(uavDx, uavDy) > state.radarRangeCm) {
+      ctx.fillStyle = "#F2B134";
+      ctx.fillText("UAV ngoài phạm vi — tăng phạm vi radar", 12, m.h - 12);
+    }
   }
 
+  // PREPARATION ROUTING BEGIN
+  const flightCommandPaths = new Set(["arm", "takeoff", "land", "rtl", "set_mode", "goto", "waypoints"]);
+  function resetCommandTargets() {
+    state.commandTargets = 2;
+    el("commandTargetsSelect").value = "2";
+    updateCommandTargetsNote();
+  }
+  function updateCommandTargetsNote() {
+    el("commandTargetsNote").textContent = state.commandTargets === 1
+      ? "Lệnh tiếp theo chỉ gửi tới ESP32 thật."
+      : state.commandTargets === 3 ? "Lệnh tiếp theo gửi tới CẢ ESP32 thật và PX4 mô phỏng."
+      : "Lệnh tiếp theo chỉ gửi tới PX4 mô phỏng.";
+    el("commandTargetsNote").style.color = state.commandTargets === 2 ? "#22C3A6" : "#F2B134";
+  }
+  el("commandTargetsSelect").addEventListener("change", (ev) => {
+    const targets = Number(ev.target.value);
+    state.commandTargets = [1, 2, 3].includes(targets) ? targets : 2;
+    el("commandTargetsSelect").value = String(state.commandTargets);
+    state.targetPoint = null;
+    state.waypoints = [];
+    refreshMissionControls();
+    drawRadar();
+    updateCommandTargetsNote();
+  });
+  window.addEventListener("pageshow", resetCommandTargets);
+  // PREPARATION ROUTING END
+
   async function apiPost(url, payload) {
+    // Capture the chosen destination with this request; never infer it from the radar source.
+    if (url.startsWith("/api/cmd/") && flightCommandPaths.has(url.slice(9)))
+      payload = { ...(payload || {}), targets: state.commandTargets };
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1228,12 +1375,19 @@
     }
     el("connectBtn").disabled = true;
     el("disconnectBtn").disabled = false;
+    resetCommandTargets();
     setConnBadge("warn", "Đang kết nối...");
 
     state.homeLatE7 = 0;
     state.homeLonE7 = 0;
     state.homeLocked = false;
-    state.trail = [[0, 0]];
+    state.trail = [];
+    for (let i = 0; i < 2; i++) {
+      branchViews[i].homeLocked = false;
+      branchViews[i].trail = [];
+      branchData[i] = null;
+      branchSeen[i] = 0;
+    }
     state.targetPoint = null;
     drawRadar();
 
@@ -1248,6 +1402,7 @@
   });
 
   el("disconnectBtn").addEventListener("click", async () => {
+    resetCommandTargets();
     try {
       await apiPost("/api/disconnect", {});
     } catch (_) {}
@@ -1287,8 +1442,22 @@
     apiPost("/api/cmd/history", { from_ms: 0, to_ms: toMs, max_samples: 50 }).catch((e) => appendLog(`[Lỗi] ${e.message}`));
   });
 
+  function positionSourceReady() {
+    if (state.commandTargets !== 3 && state.commandTargets !== state.selectedBranch) {
+      appendLog("[Lỗi] Chọn nguồn hiển thị trùng với nơi nhận lệnh trước khi chỉnh vị trí.");
+      return false;
+    }
+    if (!state.homeLocked || !(state.uavFlags & FLAG_GPS_FIX)) {
+      appendLog("[Lỗi] Nguồn điều khiển chưa có vị trí GPS hợp lệ.");
+      return false;
+    }
+    return true;
+  }
+
   function sendNudge(dxEastCm, dyNorthCm, dAltCm) {
-    if (!state.authenticated) return;
+    if (!state.authenticated || !positionSourceReady()) return;
+    if (state.selectedBranch === 2 && !state.targetPoint)
+      state.targetAltCm = Math.max(1, state.currentAltCm);
     const base = state.targetPoint || [state.uavLatE7, state.uavLonE7];
     const [tLat, tLon] = cmToE7(dxEastCm, dyNorthCm, base[0], base[1]);
     if (dAltCm !== 0) {
@@ -1349,7 +1518,7 @@
     appendLog("[Hành trình] Đã xóa toàn bộ danh sách điểm.");
   });
   el("sendMissionBtn").addEventListener("click", () => {
-    if (!state.authenticated || state.waypoints.length === 0) return;
+    if (!state.authenticated || state.waypoints.length === 0 || !positionSourceReady()) return;
     state.planningMode = false;
     state.targetPoint = null;
     refreshMissionControls();
@@ -1357,12 +1526,21 @@
     apiPost("/api/cmd/waypoints", { waypoints: state.waypoints }).catch((e) => appendLog(`[Lỗi] ${e.message}`));
   });
 
+  el("radarRangeSelect").addEventListener("change", (ev) => {
+    state.radarRangeCm = Number(ev.target.value);
+    drawRadar();
+  });
+
   canvas.addEventListener("click", (ev) => {
+    if (!positionSourceReady()) return;
     const rect = canvas.getBoundingClientRect();
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
     const m = getRadarMetrics();
+    if (Math.hypot(sx - m.cx, sy - m.cy) > m.radiusPx) return;
     const scale = m.radiusPx / Math.max(state.radarRangeCm, 5.0);
+    if (state.selectedBranch === 2 && !state.targetPoint)
+      state.targetAltCm = Math.max(1, state.currentAltCm);
     const dxCm = (sx - m.cx) / scale;
     const dyCm = (m.cy - sy) / scale;
     const [latE7, lonE7] = cmToE7(dxCm, dyCm, state.homeLatE7, state.homeLonE7);
@@ -1414,6 +1592,7 @@
   });
 
   evtSrc.addEventListener("auth", (e) => {
+    resetCommandTargets();
     const d = JSON.parse(e.data);
     if (d.success) {
       state.sessionToken = d.token_hex || "";
@@ -1433,6 +1612,7 @@
   });
 
   evtSrc.addEventListener("closed", (e) => {
+    resetCommandTargets();
     const d = JSON.parse(e.data);
     setControlsEnabled(false);
     el("connectBtn").disabled = false;
@@ -1455,33 +1635,33 @@
 
   evtSrc.addEventListener("ack", (e) => {
     const a = JSON.parse(e.data);
-    appendLog(`[RX <- ACK] ${a.cmd_name} (seq=${a.cmd_seq}) -> ${a.status_label}`);
+    appendLog(`[${branchName(a.branch)} RX <- ACK] ${a.cmd_name} (seq=${a.cmd_seq}) -> ${a.status_label}`);
   });
 
   evtSrc.addEventListener("status", (e) => {
     const st = JSON.parse(e.data);
     if (st.status === 0) {
-      updateTelemetryUI(st.telemetry);
-      appendLog(`[RX <- STATUS_RES] OK | mode=${st.mode} | alt=${st.telemetry.alt_cm}cm`);
+      updateTelemetryUI({ ...st.telemetry, branch: st.branch || 1 });
+      appendLog(`[${branchName(st.branch)} RX <- STATUS_RES] OK | mode=${st.mode} | alt=${st.telemetry.alt_cm}cm`);
     } else {
-      appendLog(`[RX <- STATUS_RES] ${st.status_label}`);
+      appendLog(`[${branchName(st.branch)} RX <- STATUS_RES] ${st.status_label}`);
     }
   });
 
   evtSrc.addEventListener("history", (e) => {
     const h = JSON.parse(e.data);
     if (h.status !== 0) {
-      appendLog(`[RX <- HISTORY_RES] Lỗi truy vấn lịch sử: ${h.status_label}`);
+      appendLog(`[${branchName(h.branch)} RX <- HISTORY_RES] Lỗi truy vấn lịch sử: ${h.status_label}`);
       return;
     }
     if (!h.samples || h.samples.length === 0) {
-      appendLog("[RX <- HISTORY_RES] Không có mẫu lịch sử nào trong khoảng thời gian yêu cầu.");
+      appendLog(`[${branchName(h.branch)} HISTORY] Kết thúc dữ liệu lịch sử.`);
       return;
     }
     const f = h.samples[0];
     const l = h.samples[h.samples.length - 1];
     appendLog(
-      `[RX <- HISTORY_RES] Nhận ${h.samples.length} mẫu | ` +
+      `[${branchName(h.branch)} RX <- HISTORY_RES] Nhận ${h.samples.length} mẫu | ` +
       `Đầu: alt=${f.alt_cm}cm, gs=${f.ground_speed_cm_s}cm/s | ` +
       `Cuối: alt=${l.alt_cm}cm, gs=${l.ground_speed_cm_s}cm/s`
     );
@@ -1489,8 +1669,13 @@
 
   evtSrc.addEventListener("uav_event", (e) => {
     const ev = JSON.parse(e.data);
-    appendLog(`[EVENT] ${ev.event_label}: ${ev.message}`);
+    appendLog(`[${branchName(ev.branch)} EVENT] ${ev.event_label}: ${ev.message}`);
     const banner = el("modeBanner");
+    if (ev.event_code === 1 || ev.event_code === 5) {
+      branchSeen[(ev.branch || 1) - 1] = 0;
+      updateBranchSummaries();
+    }
+    if ((ev.branch || 1) !== state.selectedBranch) return;
     if (ev.event_code === 1 || ev.event_code === 5) {
       banner.textContent = `Cảnh báo: ${ev.message}`;
       banner.className = "mode-strip alert";
@@ -1502,14 +1687,15 @@
 
   evtSrc.addEventListener("uav_error", (e) => {
     const err = JSON.parse(e.data);
-    appendLog(`[ERROR] ${err.status_label} | ${err.message}`);
+    appendLog(`[${branchName(err.branch)} ERROR] ${err.status_label} | ${err.message}`);
   });
 
   evtSrc.addEventListener("cmd_sent", (e) => appendLog(JSON.parse(e.data).desc));
   evtSrc.addEventListener("log", (e) => appendLog(JSON.parse(e.data).msg));
 
   window.addEventListener("resize", drawRadar);
-  updateDpadLabels();
+  resetCommandTargets();
+  configureStepInputs();
   setControlsEnabled(false);
   drawRadar();
 })();

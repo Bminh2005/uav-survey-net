@@ -24,6 +24,8 @@ typedef struct
 } conn_t;
 
 static conn_t g_srv;
+static frame_hdr_t g_goto_request;
+static uint64_t g_goto_deadline;
 static int g_udp_srv = -1;
 static int g_epfd = -1;
 static int g_timerfd = -1;
@@ -184,15 +186,9 @@ static void handle_msg(const frame_hdr_t *h, const uint8_t *p)
 
     case MT_CMD_TAKEOFF:
     {
-        int32_t cur_alt_cm = mav_get_state()->alt_cm;
-        int32_t target_cm = cur_alt_cm + 500;
-        if (target_cm < 1000)
-            target_cm = 1000;
-        fprintf(stderr, "[cmd] TAKEOFF cur=%d cm (%.2fm), target=%d cm (%.2fm)\n",
-                cur_alt_cm, cur_alt_cm / 100.0, target_cm, target_cm / 100.0);
-        mav_send_hold_mode();
-        mav_send_arm(1);
-        mav_send_takeoff(target_cm);
+        if (!(mav_get_state()->flags & 1)) { send_cmd_ack(h, 12); break; }
+        /* Match CONFIG_UAV_TAKEOFF_CM=50 in current ESP32 firmware. */
+        mav_send_takeoff(50);
         send_cmd_ack(h, 0);
         break;
     }
@@ -207,19 +203,20 @@ static void handle_msg(const frame_hdr_t *h, const uint8_t *p)
         break;
 
     case MT_CMD_ARM:
+        if (mav_get_state()->alt_cm > 8) { send_cmd_ack(h, 12); break; }
         mav_send_hold_mode(); /* đảm bảo không ở MISSION mode */
         mav_send_heartbeat(); /* refresh gcs_connection_lost ngay trước arm */
-        mav_send_arm(1);
+        mav_send_arm(!(mav_get_state()->flags & 1)); /* ESP32 ARM toggles. */
         send_cmd_ack(h, 0);
         break;
     case MT_CMD_GOTO:
-        if (h->payload_len >= 12)
+        if (h->payload_len != 12) { send_cmd_ack(h, 7); break; }
+        if (g_goto_deadline) { send_cmd_ack(h, 12); break; }
         {
-            mav_send_goto(get_i32(p, 0), get_i32(p, 4), get_i32(p, 8));
-            send_cmd_ack(h, 0);
+            int rc = mav_send_goto(get_i32(p, 0), get_i32(p, 4), get_i32(p, 8));
+            if (rc) send_cmd_ack(h, (uint16_t)rc);
+            else { g_goto_request = *h; g_goto_deadline = now_ms() + 2000; }
         }
-        else
-            send_cmd_ack(h, 1);
         break;
 
     case MT_CMD_SET_MODE:
@@ -312,6 +309,13 @@ static void on_timer(void)
         last_hb_ms = now;
     }
 
+    if (g_goto_deadline) {
+        int result = mav_goto_result();
+        if (result >= 0 || now >= g_goto_deadline) {
+            send_cmd_ack(&g_goto_request, result >= 0 ? (uint16_t)result : 12);
+            g_goto_deadline = 0;
+        }
+    }
     uint8_t tele[TELEMETRY_PAYLOAD_LEN];
     mav_build_telemetry_payload(tele);
     send_frame_udp(MT_TELEMETRY, tele, TELEMETRY_PAYLOAD_LEN);
@@ -321,8 +325,8 @@ int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
 
-    g_device_id = (argc > 1) ? argv[1] : "uav01";
-    g_secret = (argc > 2) ? argv[2] : "uav-demo";
+    g_device_id = (argc > 1) ? argv[1] : "uav01-sim";
+    g_secret = (argc > 2) ? argv[2] : "sim-demo";
     const char *srv_host = (argc > 3) ? argv[3] : "127.0.0.1";
     const char *srv_tcp = (argc > 4) ? argv[4] : "8080";
     const char *srv_udp = (argc > 5) ? argv[5] : "8081";

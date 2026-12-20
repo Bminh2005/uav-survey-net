@@ -27,7 +27,10 @@ build/%.o: src/%.c
 
 -include $(OBJ:.o=.d)
 
+run: all
+	./$(TARGET)
+
 clean:
 	rm -f $(OBJ) $(OBJ:.o=.d) $(TARGET)
 
-.PHONY: all clean
+.PHONY: all run clean

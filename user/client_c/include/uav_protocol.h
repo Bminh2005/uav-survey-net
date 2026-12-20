@@ -48,6 +48,8 @@ typedef enum {
     UAV_OP_HISTORY_RES    = 0x43,
 
     UAV_OP_EVENT          = 0x50,
+    UAV_OP_BRANCH_MESSAGE = 0x60,
+    UAV_OP_ROUTED_COMMAND = 0x61,
     UAV_OP_ERROR          = 0x7F
 } uav_opcode_t;
 
