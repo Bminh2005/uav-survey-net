@@ -59,23 +59,18 @@ typedef struct {
     pending_t pending[PENDING_MAX];
 } server_t;
 
-static uint64_t now_ms(void) {
+static uint64_t time_ms(clockid_t clock) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
-}
-static uint64_t wall_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
+    clock_gettime(clock, &t);
     return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
 /** @brief Update level-triggered readiness without blocking the event loop. */
-static int interest(server_t *s, client_t *c) {
+static int interest(server_t *s, client_t *c, int operation) {
     struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP};
-    ev.data.fd = c->fd;
+    ev.data.ptr = c;
     if (c->outlen > 0)
         ev.events |= EPOLLOUT;
-    if (epoll_ctl(s->ep, EPOLL_CTL_MOD, c->fd, &ev) < 0) {
+    if (epoll_ctl(s->ep, operation, c->fd, &ev) < 0) {
         c->dead = 1;
         return -1;
     }
@@ -106,7 +101,7 @@ static int enqueue(server_t *s, client_t *c, uint8_t type, uint32_t seq, const u
     if (len)
         memcpy(c->out + pending + HEADER_SIZE, p, len);
     c->outlen += need;
-    return interest(s, c);
+    return interest(s, c, EPOLL_CTL_MOD);
 }
 static void error_reply(server_t *s, client_t *c, uint32_t seq, int code, const char *msg) {
     uint8_t p[258];
@@ -133,7 +128,7 @@ static void event_users(server_t *s, int branch, uint16_t code, const char *msg)
     uint8_t p[266];
     size_t n = strnlen(msg, 255);
     put_u16(p, code);
-    put_u64(p + 2, wall_ms());
+    put_u64(p + 2, time_ms(CLOCK_REALTIME));
     p[10] = (uint8_t)n;
     memcpy(p + 11, msg, n);
     fprintf(stderr, "[event %u %s] %s\n", code, branch ? "sim" : "real", msg);
@@ -142,19 +137,12 @@ static void event_users(server_t *s, int branch, uint16_t code, const char *msg)
             branch_reply(s, &s->clients[i], branch, EVENT, 0, p, (uint32_t)n + 11);
 }
 static void ack_user(server_t *s, pending_t *r, const uint8_t *ack, int status) {
-    if (r->owner >= 0) {
-        client_t *c = &s->clients[r->owner];
-        if (c->fd >= 0) {
-            uint8_t p[7];
-            if (ack)
-                memcpy(p, ack, 7);
-            else {
-                put_u16(p, (uint16_t)status);
-                p[2] = r->type;
-            }
-            put_u32(p + 3, r->user_seq);
-            branch_reply(s, c, r->branch, CMD_ACK, r->user_seq, p, 7);
-        }
+    if (r->owner >= 0 && s->clients[r->owner].fd >= 0) {
+        uint8_t p[7];
+        put_u16(p, ack ? get_u16(ack) : (uint16_t)status);
+        p[2] = r->type;
+        put_u32(p + 3, r->user_seq);
+        branch_reply(s, &s->clients[r->owner], r->branch, CMD_ACK, r->user_seq, p, 7);
     }
     r->used = 0;
 }
@@ -226,14 +214,10 @@ static int forward_command(server_t *s, int branch, int owner, uint8_t type, uin
         if (!(landed && type == CMD_ARM))
             return ERR_BUSY;
     }
-    pending_t *r = NULL;
-    for (int i = 0; i < PENDING_MAX; i++)
-        if (!s->pending[i].used) {
-            r = &s->pending[i];
-            break;
-        }
-    if (!r)
-        return ERR_BUSY;
+    int slot = 0;
+    while (slot < PENDING_MAX && s->pending[slot].used) slot++;
+    if (slot == PENDING_MAX) return ERR_BUSY;
+    pending_t *r = &s->pending[slot];
     uint32_t wire = ++s->next_seq;
     if (!wire)
         wire = ++s->next_seq;
@@ -243,7 +227,7 @@ static int forward_command(server_t *s, int branch, int owner, uint8_t type, uin
                      .wire_seq = wire,
                      .user_seq = seq,
                      .type = type,
-                     .expires = now_ms() + (uint64_t)s->cfg.command_ms};
+                     .expires = time_ms(CLOCK_MONOTONIC) + (uint64_t)s->cfg.command_ms};
     if (enqueue(s, &s->clients[d->client], type, wire, p, n)) {
         r->used = 0;
         return ERR_UAV_OFFLINE;
@@ -288,7 +272,7 @@ static void authenticate(server_t *s, client_t *c, uint32_t seq, const uint8_t *
     }
     c->role = p[0];
     strcpy(c->id, id);
-    c->last_pong = now_ms();
+    c->last_pong = time_ms(CLOCK_MONOTONIC);
     c->next_ping = c->last_pong + (uint64_t)s->cfg.ping_ms;
     memcpy(response + 2, c->token, 16);
     enqueue(s, c, AUTH_RES, seq, response, 18);
@@ -318,7 +302,7 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
             enqueue(s, c, PONG, seq, NULL, 0);
         else if (seq && seq == c->ping_seq && seq != c->acked_ping) {
             c->acked_ping = seq;
-            c->last_pong = now_ms();
+            c->last_pong = time_ms(CLOCK_MONOTONIC);
         }
         return;
     }
@@ -385,52 +369,39 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         c->subscribed = 0;
         return;
     }
-    if (type == GET_STATUS) {
-        if (n)
-            goto bad_payload;
-        for (int branch = 0; branch < 2; branch++) {
-            drone_t *d = &s->drones[branch];
-            uint8_t response[55] = {0};
-            put_u16(response, d->client >= 0 && d->have_sample ? OK : ERR_UAV_OFFLINE);
-            if (d->have_sample) {
-                size_t i = (d->ring_head + d->ring_count - 1) % RING_CAP;
-                memcpy(response + 2, d->ring[i].data, 52);
-                response[54] = d->ring[i].data[32];
-            }
-            branch_reply(s, c, branch, STATUS_RES, seq, response, 55);
-        }
-        return;
-    }
-    if (type == GET_HISTORY) {
-        if (n != 20 || get_u64(p) > get_u64(p + 8) || get_u32(p + 16) == 0)
+    if (type == GET_STATUS || type == GET_HISTORY) {
+        if (type == GET_STATUS ? n != 0 :
+            (n != 20 || get_u64(p) > get_u64(p + 8) || get_u32(p + 16) == 0))
             goto bad_payload;
         for (int branch = 0; branch < 2; branch++) {
             drone_t *d = &s->drones[branch];
             uint8_t response[4 + 52 * 64] = {0};
-            uint16_t count = 0;
-            uint32_t remaining = get_u32(p + 16);
-            if (remaining > RING_CAP)
-                remaining = RING_CAP;
-            for (size_t i = 0; i < d->ring_count && remaining; i++) {
-                sample_t *sample = &d->ring[(d->ring_head + i) % RING_CAP];
-                uint64_t stamp = get_u64(sample->data);
-                if (stamp < get_u64(p) || stamp > get_u64(p + 8))
-                    continue;
-                memcpy(response + 4 + 52 * count, sample->data, 52);
-                count++;
-                remaining--;
-                if (count == 64) {
-                    put_u16(response + 2, count);
-                    branch_reply(s, c, branch, HISTORY_RES, seq, response, 4 + 52 * count);
-                    count = 0;
+            if (type == GET_STATUS) {
+                put_u16(response, d->client >= 0 && d->have_sample ? OK : ERR_UAV_OFFLINE);
+                if (d->have_sample) {
+                    sample_t *last = &d->ring[(d->ring_head + d->ring_count - 1) % RING_CAP];
+                    memcpy(response + 2, last->data, 52);
+                    response[54] = last->data[32];
                 }
+                branch_reply(s, c, branch, STATUS_RES, seq, response, 55);
+                continue;
             }
-            if (count) {
+            uint32_t remaining = get_u32(p + 16);
+            if (remaining > RING_CAP) remaining = RING_CAP;
+            size_t i = 0;
+            uint16_t count;
+            do {
+                count = 0;
+                while (i < d->ring_count && remaining && count < 64) {
+                    sample_t *sample = &d->ring[(d->ring_head + i++) % RING_CAP];
+                    uint64_t stamp = get_u64(sample->data);
+                    if (stamp < get_u64(p) || stamp > get_u64(p + 8)) continue;
+                    memcpy(response + 4 + 52 * count++, sample->data, 52);
+                    remaining--;
+                }
                 put_u16(response + 2, count);
                 branch_reply(s, c, branch, HISTORY_RES, seq, response, 4 + 52 * count);
-            }
-            put_u16(response + 2, 0);
-            branch_reply(s, c, branch, HISTORY_RES, seq, response, 4);
+            } while (count);
         }
         return;
     }
@@ -484,7 +455,7 @@ static void write_client(server_t *s, client_t *c) {
         free(c->out);
         c->out = NULL;
     }
-    interest(s, c);
+    interest(s, c, EPOLL_CTL_MOD);
 }
 static void accept_clients(server_t *s) {
     for (int budget = 0; budget < CLIENT_MAX; budget++) {
@@ -515,16 +486,10 @@ static void accept_clients(server_t *s) {
         client_t *c = &s->clients[i];
         memset(c, 0, sizeof(*c));
         c->fd = fd;
-        c->accepted = now_ms();
+        c->accepted = time_ms(CLOCK_MONOTONIC);
         c->ip = addr.sin_addr;
         c->in = malloc(IN_CAP);
-        if (!c->in || random_bytes(c->nonce, 16)) {
-            c->dead = 1;
-            continue;
-        }
-        struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP};
-        ev.data.fd = fd;
-        if (epoll_ctl(s->ep, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        if (!c->in || random_bytes(c->nonce, 16) || interest(s, c, EPOLL_CTL_ADD)) {
             c->dead = 1;
             continue;
         }
@@ -582,7 +547,7 @@ static void receive_udp(server_t *s) {
         d->last_udp = seq;
         d->have_seq = 1;
         d->have_sample = 1;
-        d->last_telem = now_ms();
+        d->last_telem = time_ms(CLOCK_MONOTONIC);
         sample_t sample = {.seq = seq};
         memcpy(sample.data, p, 52);
         if (d->ring_count == RING_CAP) {
@@ -611,34 +576,26 @@ static void receive_udp(server_t *s) {
 }
 /** @brief Apply monotonic deadlines and return milliseconds to the next timer. */
 static uint64_t timers(server_t *s) {
-    uint64_t now = now_ms(), next = now + 1000;
+    uint64_t now = time_ms(CLOCK_MONOTONIC), next = now + 1000;
     for (int i = 0; i < CLIENT_MAX; i++) {
         client_t *c = &s->clients[i];
         if (c->fd < 0 || c->dead)
             continue;
-        if (!c->role) {
-            uint64_t deadline = c->accepted + (uint64_t)s->cfg.auth_ms;
-            if (now >= deadline)
-                c->dead = 1;
-            else if (deadline < next)
-                next = deadline;
-            continue;
-        }
-        uint64_t expiry = c->last_pong + (uint64_t)s->cfg.timeout_ms;
+        uint64_t expiry = c->role ? c->last_pong + (uint64_t)s->cfg.timeout_ms
+                                  : c->accepted + (uint64_t)s->cfg.auth_ms;
         if (now >= expiry) {
-            fprintf(stderr, "[heartbeat] timeout %s\n", c->id);
+            if (c->role) fprintf(stderr, "[heartbeat] timeout %s\n", c->id);
             c->dead = 1;
             continue;
         }
-        if (expiry < next)
-            next = expiry;
+        if (expiry < next) next = expiry;
+        if (!c->role) continue;
         if (now >= c->next_ping) {
             c->ping_seq = ++s->next_seq;
             enqueue(s, c, PING, c->ping_seq, NULL, 0);
             c->next_ping = now + (uint64_t)s->cfg.ping_ms;
         }
-        if (c->next_ping < next)
-            next = c->next_ping;
+        if (c->next_ping < next) next = c->next_ping;
     }
     for (int i = 0; i < PENDING_MAX; i++)
         if (s->pending[i].used) {
@@ -705,10 +662,10 @@ int server_run(const char *path) {
         goto cleanup;
     }
     struct epoll_event ev = {.events = EPOLLIN};
-    ev.data.fd = s->listen_fd;
+    ev.data.ptr = NULL;
     if (epoll_ctl(s->ep, EPOLL_CTL_ADD, s->listen_fd, &ev))
         goto cleanup;
-    ev.data.fd = s->udp_fd;
+    ev.data.ptr = s;
     if (epoll_ctl(s->ep, EPOLL_CTL_ADD, s->udp_fd, &ev))
         goto cleanup;
     fprintf(stderr, "[server] TCP=%d UDP=%d epoll + storage thread\n", s->cfg.tcp_port,
@@ -747,27 +704,14 @@ int server_run(const char *path) {
             break;
         }
         for (int i = 0; i < n; i++) {
-            int fd = events[i].data.fd;
-            if (fd == s->listen_fd) {
-                accept_clients(s);
-                continue;
-            }
-            if (fd == s->udp_fd) {
-                receive_udp(s);
-                continue;
-            }
-            for (int j = 0; j < CLIENT_MAX; j++) {
-                client_t *c = &s->clients[j];
-                if (c->fd != fd || c->dead)
-                    continue;
-                if (events[i].events & EPOLLIN)
-                    read_client(s, c);
-                if (!c->dead && (events[i].events & EPOLLOUT))
-                    write_client(s, c);
-                if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))
-                    c->dead = 1;
-                break;
-            }
+            void *source = events[i].data.ptr;
+            if (!source) { accept_clients(s); continue; }
+            if (source == s) { receive_udp(s); continue; }
+            client_t *c = source;
+            if (c->dead) continue;
+            if (events[i].events & EPOLLIN) read_client(s, c);
+            if (!c->dead && (events[i].events & EPOLLOUT)) write_client(s, c);
+            if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) c->dead = 1;
         }
         for (int i = 0; i < CLIENT_MAX; i++)
             if (s->clients[i].fd >= 0 && s->clients[i].dead)

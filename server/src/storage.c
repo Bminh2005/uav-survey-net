@@ -30,14 +30,11 @@ static int write_sample(storage_t *s, const sample_t *t) {
     if (size < 0)
         return -1;
     if (size >= 64L * 1024 * 1024) {
-        if (fclose(s->file)) {
-            s->file = NULL;
-            return -1;
-        }
+        int failed = fclose(s->file);
         s->file = NULL;
         char rotated[520];
         snprintf(rotated, sizeof(rotated), "%s.1", s->path);
-        if (rename(s->path, rotated) || open_log(s))
+        if (failed || rename(s->path, rotated) || open_log(s))
             return -1;
     }
     return 0;
