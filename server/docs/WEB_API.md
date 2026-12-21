@@ -43,8 +43,12 @@ Không tự retry lệnh sau timeout, tránh thực thi hai lần.
 
 Các trường web đang dùng: `alt` m, `speed` m/s, `battery` %, `mode`, `dx_cm`, `dy_cm`.
 Giữ `mode` cũ: 0 idle, 1 mission, 2 RTL, 3 landed; `flight_mode` là enum gốc v1.
-`battery_mv` là số đo gốc; battery % ước lượng theo pin demo 3S 10500..12600mV.
+`battery_mv` là số đo gốc; battery % ước lượng theo pin 1S 3300..4200mV khi dưới
+5000mV, ngược lại theo pin demo 3S 10500..12600mV.
 Home radar là GPS armed đầu tiên gateway quan sát; trước đó tham chiếu (0,0).
+`dx_cm`/`dy_cm` lấy từ `x_cm`/`y_cm` (vị trí local ước tính) khi telemetry bật
+flags bit4; nếu không thì tính từ lat/lon GPS so với home. API trả thêm
+`x_cm`, `y_cm`, `local_pos_valid` để phân biệt hai nguồn vị trí.
 Mẫu còn có lat/lon, góc, RSSI, cảm biến môi trường, timestamp_ms, seq, age_ms.
 Không có telemetry giả khi UAV chưa gửi dữ liệu.
 

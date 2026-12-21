@@ -7,3 +7,6 @@
 /server/telemetry_log.csv*
 __pycache__/
 *.pyc
+
+# Local debug plots (FFT/telemetry images)
+esp32_drone/plots/

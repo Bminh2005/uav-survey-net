@@ -15,6 +15,8 @@ Server không điều khiển phần cứng hoặc tự chạy mô phỏng bay.
    Đây là thay đổi công thức xác thực, các đầu UAV/User phải dùng cùng công thức.
 2. Các trường telemetry trong PDF cộng lại thành **50 byte**, dù đặc tả ghi 52.
    Giữ kích thước 52 byte bằng cách dùng **reserved[6]** thay cho reserved[4].
+   Bản mở rộng vị trí local dùng 4 byte đầu của reserved[6] cho `x_cm`/`y_cm`
+   (i16 big-endian, xem bảng layout bên dưới) khi flags bit4 bật; 2 byte cuối vẫn 0.
 3. PDF yêu cầu kiểm tra session token UDP nhưng chưa đặt token vào payload.
    Datagram UAV dùng `header | session_token[16] | telemetry[52]`:
    payload_len=68, toàn gói=80 byte. TCP TELEMETRY_PUSH chỉ mang telemetry[52].
@@ -86,9 +88,15 @@ GOTO dùng cùng miền tọa độ. UAV chịu trách nhiệm thực thi missio
 | 32/33/34/35 | u8/u8/u8/i8 | flight_mode / flags / satellites / rssi |
 | 36 | i16 | temp_cdeg |
 | 38/40/42/44 | u16 | humidity_cpct / pressure_x10hpa / pm25_ugm3 / wind_cm_s |
-| 46 | byte[6] | reserved, gửi 0 |
+| 46 | i16 | x_cm: vị trí local X ước tính (cm), dùng khi flags bit4 bật |
+| 48 | i16 | y_cm: vị trí local Y ước tính (cm), dùng khi flags bit4 bật |
+| 50 | byte[2] | reserved, gửi 0 |
 
-Flags: bit0 armed, bit1 GPS fix, bit2 RTL active, bit3 low battery.
+Flags: bit0 armed, bit1 GPS fix, bit2 RTL active, bit3 low battery,
+bit4 local position valid (`x_cm`/`y_cm` có ý nghĩa). Vùng reserved trước đây
+gửi 0; nay 4 byte đầu mang vị trí local theo số nguyên 16-bit big-endian có dấu,
+giữ nguyên kích thước telemetry 52 byte để tương thích ngược. UAV không có GPS
+để bit1 bằng 0 và lat/lon bằng 0, chỉ bật bit4.
 Server nhận UDP chỉ khi UAV TCP đang xác thực, IP trùng và token hợp lệ.
 Gói sai, trùng hoặc cũ bị bỏ; seq uint32 xử lý cả wrap-around, đếm khoảng mất mẫu.
 Đây là session binding, không phải mã hóa hay MAC chống sửa nội dung datagram.
@@ -141,3 +149,26 @@ Frontend riêng kết nối qua thành phần server `web_gateway.py`: HTTP API
 Xem [WEB_API.md](WEB_API.md). Phần này không thay đổi giao thức UAV hay firmware.
 
 SHA-256 và random dùng thư viện OpenSSL (`libssl-dev`, link `-lcrypto`).
+
+## CMD_CALIB: hiệu chỉnh gyro ESP32 (0x18)
+
+- USER gửi qua ROUTED_COMMAND, targets=1, inner opcode=0x18, payload rỗng.
+  Server từ chối toàn bộ lệnh (ERR_BAD_FRAME) nếu targets khác 1.
+- Server kiểm tra payload, quản lý pending/sequence như các lệnh khác. Nhánh mô phỏng trả ERR_UNKNOWN_TYPE, không chuyển opcode mới tới bridge PX4.
+- ESP32 chỉ chấp nhận khi đã khởi tạo, có liên kết và DISARM; khi calib đang chạy, yêu cầu calib/ARM mới trả ERR_BUSY.
+- Worker gọi hàm calib gyro có sẵn. TCP heartbeat/UDP telemetry không đợi worker. ACK CMD_ACK có cmd_type=0x18 và sequence tương ứng chỉ được gửi khi worker hoàn tất: OK hoặc ERR_INTERNAL.
+- Giữ timeout chờ lệnh đủ cho hàm calib (mặc định command_ms=5000, hàm phần cứng chờ tối đa khoảng 2000 ms).
+- Đường HTTP client C: POST /api/cmd/calib với JSON {"targets":1}; SIM hoặc targets khác 1 bị HTTP 400. Phiên bản network-only chưa hiện thực calib từ xa, trả lỗi không hỗ trợ.
+
+Đích điều khiển hiện nhận targets=1 (ESP32 thật) hoặc targets=2 (mô phỏng); targets=3 bị từ chối ở HTTP, client C và server. Đăng ký nhận telemetry cả hai nguồn vẫn được giữ.
+
+## Failsafe mất USER / mất PONG
+
+- Không còn USER role=2 nào đang xác thực trong `user_loss_ms` (mặc định 5000 ms):
+  server tự gửi `CMD_LAND` (0x11) qua TCP tới các UAV đang kết nối.
+- UAV không trả PONG trong `pong_loss_ms` (mặc định 4500 ms; với `ping_ms=2000`
+  tương đương khoảng 2 PING/PONG liên tiếp bị lỡ): server tự gửi `CMD_LAND` qua TCP
+  tới UAV đó. Lệnh failsafe dùng đường TCP sẵn có, không gửi ACK cho USER.
+- Phía ESP32 khi mất TCP/Wi-Fi hoặc PING thưa quá `LINK_WEAK_MS` (4,5 s) cũng tự
+  hạ cánh tại chỗ rồi disarm thay vì cắt động cơ ngay. Hai tham số server nằm trong
+  `config/server.conf` và được reload khi SIGHUP.

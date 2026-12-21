@@ -38,7 +38,7 @@ Thay COM5 bằng cổng của board. Có thể giữ Network simulation only b�
 - TCP frame: header 12 byte, magic `0xBEEF`, version 1, big-endian; challenge/auth, session token, ACK và heartbeat theo server hiện tại.
 - UDP telemetry: header 12 + token 16 + payload 52 = 80 byte.
 - Ứng dụng hỗ trợ ARM toggle, TAKEOFF mặc định 50 cm, LAND, SET_MODE HOLD. GPS GOTO, RTL, mission và các mode còn lại chưa được hiện thực trong ứng dụng ESP32 này: trả lỗi không hỗ trợ, không giả báo thành công.
-- Không có opcode CALIB từ server; hàm calib gyro nội bộ có trong state estimator.
+- Giao tiếp nhận opcode CMD_CALIB (0x18). Ứng dụng mẫu network-only chưa hiện thực calib từ xa và trả lỗi không hỗ trợ; bản phần cứng tích hợp tại esp32_drone có worker calib gyro riêng. Hàm calib nội bộ trong state estimator của mẫu vẫn giữ nguyên.
 - Chế độ network-only sinh trạng thái thử, không điều khiển motor và không phải mô phỏng vật lý PX4. Dữ liệu GPS chưa có thì để trống và không bật cờ GPS-fix.
 - Device ID mặc định `uav01` vào nhánh thật của server; lệnh mặc định của web/server hiện chỉ tới nhánh mô phỏng. Khi thử mẫu này, chọn đúng nhánh theo tài khoản đã cấu hình; không chạy trùng ID với board thật. Nhánh mô phỏng dùng ID/key tương ứng trong cấu hình server.
 

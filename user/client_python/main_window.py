@@ -175,6 +175,7 @@ class MainWindow(QMainWindow):
         self.target_alt_cm: int = 10
         self.salt_hex: str = DEFAULT_SALT_HEX
         self.is_uav_armed: bool = False
+        self._local_pos_active: bool = False
 
         self.waypoints: List[WaypointItem] = []
         self.last_history: List[TelemetryPayload] = []
@@ -646,21 +647,36 @@ class MainWindow(QMainWindow):
             self.current_alt_cm = t.alt_cm
         self.is_uav_armed = t.is_armed
 
+        local_pos = t.has_local_position
+        if local_pos:
+            if not self._local_pos_active:
+                self.map_widget.canvas_map.reset_home(0, 0)
+                self._local_pos_active = True
+            map_lat_e7, map_lon_e7 = cm_to_e7(t.x_cm, t.y_cm, 0, 0)
+        else:
+            if self._local_pos_active:
+                self.map_widget.canvas_map.reset_home(0, 0)
+                self._local_pos_active = False
+            map_lat_e7, map_lon_e7 = t.lat_e7, t.lon_e7
+
         # Cập nhật vị trí trên Radar trước (để tự chốt HOME nếu là mẫu đầu tiên)
         self.map_widget.update_uav_position(
-            lat_e7=t.lat_e7,
-            lon_e7=t.lon_e7,
+            lat_e7=map_lat_e7,
+            lon_e7=map_lon_e7,
             flight_mode=t.flight_mode,
             alt_cm=t.alt_cm,
             flags=t.flags,
         )
 
-        dx_cm, dy_cm = e7_to_cm(
-            t.lat_e7,
-            t.lon_e7,
-            self.map_widget.home_lat_e7,
-            self.map_widget.home_lon_e7,
-        )
+        if local_pos:
+            dx_cm, dy_cm = float(t.x_cm), float(t.y_cm)
+        else:
+            dx_cm, dy_cm = e7_to_cm(
+                t.lat_e7,
+                t.lon_e7,
+                self.map_widget.home_lat_e7,
+                self.map_widget.home_lon_e7,
+            )
 
         # Động học
         self.alt_label.setText(f"{t.alt_cm} cm ({t.alt_m:.2f}m)")
@@ -686,7 +702,13 @@ class MainWindow(QMainWindow):
             )
             self.arm_btn.setText("ARM\n(Bật ĐC)")
 
-        if t.has_gps_fix:
+        if t.has_local_position:
+            self.gps_badge.setText("LOCAL POS")
+            self.gps_badge.setStyleSheet(
+                "font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; "
+                "padding: 3px 8px; border-radius: 4px; background-color: #14532d; color: #86efac;"
+            )
+        elif t.has_gps_fix:
             self.gps_badge.setText("GPS FIX")
             self.gps_badge.setStyleSheet(
                 "font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; "
@@ -975,6 +997,7 @@ class MainWindow(QMainWindow):
         )
 
         self.map_widget.canvas_map.reset_home(0, 0)
+        self._local_pos_active = False
         self.map_widget.set_target_point(None)
 
         self.tcp_worker = TcpClientWorker(

@@ -257,6 +257,9 @@ static int json_parse_waypoints(
 static size_t format_telemetry_json(const uav_telemetry_t *t, char *buf, size_t cap) {
     char mode_esc[128];
     json_escape(uav_proto_flight_mode_label_vi(t->flight_mode), mode_esc, sizeof(mode_esc));
+    int16_t x_cm = (int16_t)(((uint16_t)t->reserved[0] << 8) | t->reserved[1]);
+    int16_t y_cm = (int16_t)(((uint16_t)t->reserved[2] << 8) | t->reserved[3]);
+    unsigned local_pos_valid = (t->flags & 0x10u) ? 1u : 0u;
     return (size_t)snprintf(
         buf,
         cap,
@@ -266,7 +269,8 @@ static size_t format_telemetry_json(const uav_telemetry_t *t, char *buf, size_t 
         "\"flight_mode\":%u,\"flight_mode_label\":\"%s\","
         "\"flags\":%u,\"satellites\":%u,\"rssi\":%d,"
         "\"temp_cdeg\":%d,\"humidity_cpct\":%u,\"pressure_x10hpa\":%u,"
-        "\"pm25_ugm3\":%u,\"wind_cm_s\":%u}",
+        "\"pm25_ugm3\":%u,\"wind_cm_s\":%u,"
+        "\"x_cm\":%d,\"y_cm\":%d,\"local_pos_valid\":%u}",
         (unsigned long long)t->timestamp_ms,
         (int)t->lat_e7,
         (int)t->lon_e7,
@@ -287,7 +291,10 @@ static size_t format_telemetry_json(const uav_telemetry_t *t, char *buf, size_t 
         (unsigned)t->humidity_cpct,
         (unsigned)t->pressure_x10hpa,
         (unsigned)t->pm25_ugm3,
-        (unsigned)t->wind_cm_s
+        (unsigned)t->wind_cm_s,
+        (int)x_cm,
+        (int)y_cm,
+        local_pos_valid
     );
 }
 
@@ -495,7 +502,7 @@ static void cb_history_source(void *ud, uint8_t branch, uint16_t status, const u
     if (!is_current_session(ud)) return;
 
     json_escape(uav_proto_error_label_vi(status), lbl_esc, sizeof(lbl_esc));
-    cap = 512u + (size_t)count * 160u;
+    cap = 512u + (size_t)count * 256u;
     json = (char *)malloc(cap);
     if (!json) return;
 
@@ -509,11 +516,14 @@ static void cb_history_source(void *ud, uint8_t branch, uint16_t status, const u
     );
 
     for (i = 0; i < count; ++i) {
+        int16_t x_cm = (int16_t)(((uint16_t)samples[i].reserved[0] << 8) | samples[i].reserved[1]);
+        int16_t y_cm = (int16_t)(((uint16_t)samples[i].reserved[2] << 8) | samples[i].reserved[3]);
         pos += (size_t)snprintf(
             json + pos,
             cap - pos,
             "%s{\"timestamp_ms\":%llu,\"lat_e7\":%d,\"lon_e7\":%d,\"alt_cm\":%d,"
-            "\"ground_speed_cm_s\":%u,\"battery_mv\":%u,\"flight_mode\":%u}",
+            "\"ground_speed_cm_s\":%u,\"battery_mv\":%u,\"flight_mode\":%u,"
+            "\"x_cm\":%d,\"y_cm\":%d,\"local_pos_valid\":%u}",
             (i > 0u ? "," : ""),
             (unsigned long long)samples[i].timestamp_ms,
             (int)samples[i].lat_e7,
@@ -521,7 +531,10 @@ static void cb_history_source(void *ud, uint8_t branch, uint16_t status, const u
             (int)samples[i].alt_cm,
             (unsigned)samples[i].ground_speed_cm_s,
             (unsigned)samples[i].battery_mv,
-            (unsigned)samples[i].flight_mode
+            (unsigned)samples[i].flight_mode,
+            (int)x_cm,
+            (int)y_cm,
+            (samples[i].flags & 0x10u) ? 1u : 0u
         );
     }
     snprintf(json + pos, cap - pos, "]}");
@@ -768,7 +781,7 @@ static uint32_t dispatch_simple_cmd(const char *path, const char *body, size_t b
     /* Missing target defaults to SIM; malformed targets must never enable REAL. */
     if (value) {
         const char *tail = value < body + body_len ? skip_ws(value + 1, body + body_len) : value;
-        if (value >= body + body_len || *value < '1' || *value > '3' ||
+        if (value >= body + body_len || *value < '1' || *value > '2' ||
             tail >= body + body_len || (*tail != ',' && *tail != '}')) {
             *out_bad_req = 1;
             return 0;
@@ -778,6 +791,10 @@ static uint32_t dispatch_simple_cmd(const char *path, const char *body, size_t b
     uav_mutex_lock(&g_state_mu);
     if (!g_client || !g_authenticated) goto done;
     if (!strcmp(path, "/api/cmd/arm")) type = UAV_OP_CMD_ARM;
+    else if (!strcmp(path, "/api/cmd/calib")) {
+        if (targets != 1) *out_bad_req = 1;
+        else type = UAV_OP_CMD_CALIB;
+    }
     else if (!strcmp(path, "/api/cmd/takeoff")) type = UAV_OP_CMD_TAKEOFF;
     else if (!strcmp(path, "/api/cmd/land")) type = UAV_OP_CMD_LAND;
     else if (!strcmp(path, "/api/cmd/rtl")) type = UAV_OP_CMD_RTL;

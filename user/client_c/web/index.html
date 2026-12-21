@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>UAV Survey NET v1 — Avionics Control Console</title>
 <style>
+  [hidden] { display: none !important; }
   :root {
     --bg-housing: #13171C;
     --bg-well: #0C0F13;
@@ -670,13 +671,11 @@
           <option value="1">ESP32 thật — uav01</option>
           <option value="2" selected>PX4 mô phỏng — uav01-sim</option>
         </select></label>
-        <!-- PREPARATION ROUTING: remove this selector when operation is always simultaneous. -->
         <label>Gửi lệnh tới <select id="commandTargetsSelect" aria-label="Chế độ gửi lệnh">
-          <option value="2" selected>Chỉ mô phỏng</option>
-          <option value="1">Chỉ thật</option>
-          <option value="3">Đồng thời</option>
+          <option value="2" selected>Mô phỏng</option>
+          <option value="1">ESP32 thật</option>
         </select></label>
-        <span id="commandTargetsNote">Lệnh tiếp theo chỉ gửi tới PX4 mô phỏng.</span>
+        <span id="commandTargetsNote">Lệnh tiếp theo gửi tới PX4 mô phỏng.</span>
       </div>
       <div class="mission-dock" style="flex-wrap:wrap">
         <span id="realSummary">ESP32 thật: chưa có telemetry</span>
@@ -702,7 +701,7 @@
           </div>
         </div>
 
-        <div class="mission-dock">
+        <div id="missionControls" class="mission-dock">
           <span class="dock-label">Hành trình nhiều điểm</span>
           <button id="planMissionBtn" class="grow" type="button">Lập hành trình (0/50)</button>
           <button id="undoWpBtn" type="button" disabled>Xóa 1 điểm</button>
@@ -758,11 +757,11 @@
       <div class="console-section">
         <div class="sec-head">
           <span class="sec-title">Lệnh chuyến bay</span>
-          <span class="sec-sub">CMD 0x10..0x42</span>
+          <span id="flightTargetLabel" class="sec-sub">Đích: MÔ PHỎNG</span>
         </div>
 
         <div class="fsm-grid">
-          <button id="armBtn" class="fsm-btn fsm-arm flight-ctl" type="button">
+          <button id="armBtn" class="fsm-btn fsm-arm flight-ctl" type="button" title="Space: bật/tắt động cơ">
             <span id="armBtnText">Bật động cơ</span><small>ARM</small>
           </button>
           <button id="takeoffBtn" class="fsm-btn fsm-takeoff flight-ctl" type="button">
@@ -774,7 +773,12 @@
           <button id="rtlBtn" class="fsm-btn fsm-rtl flight-ctl" type="button">
             <span>Về trạm</span><small>RTL</small>
           </button>
+          <button id="calibBtn" class="fsm-btn flight-ctl" type="button" hidden>
+            <span>Calib gyro</span><small>DISARM ONLY</small>
+          </button>
         </div>
+
+        <div class="kbd-hint"><span>Space: bật / tắt động cơ (ARM / DISARM)</span></div>
 
         <div class="mode-query-row">
           <button id="modeAutoBtn" class="flight-ctl" type="button">AUTO</button>
@@ -785,7 +789,7 @@
         </div>
       </div>
 
-      <div class="console-section">
+      <div id="navigationControls" class="console-section">
         <div class="sec-head">
           <span class="sec-title">Điều hướng vị trí</span>
           <span class="sec-sub">CMD_GOTO (cm)</span>
@@ -837,11 +841,14 @@
   const FLAG_GPS_FIX = 0x02;
   const FLAG_RTL_ACTIVE = 0x04;
   const FLAG_LOW_BATTERY = 0x08;
+  const FLAG_LOCAL_POS = 0x10;
   const MODE_RTL = 3;
 
   const state = {
     selectedBranch: 2,
     commandTargets: 2,
+    calibrationPending: false,
+    calibrationDeadline: 0,
     authenticated: false,
     sessionToken: "",
     uavLatE7: 0,
@@ -852,6 +859,7 @@
     targetAltCm: 10,
     uavMode: 0,
     uavFlags: 0,
+    localPosValid: false,
     homeLatE7: 0,
     homeLonE7: 0,
     homeLocked: false,
@@ -863,7 +871,7 @@
   };
 
   const viewKeys = ["uavLatE7", "uavLonE7", "uavAltCm", "uavYawDeg", "currentAltCm",
-    "uavMode", "uavFlags", "homeLatE7", "homeLonE7", "homeLocked", "trail"];
+    "uavMode", "uavFlags", "localPosValid", "homeLatE7", "homeLonE7", "homeLocked", "trail"];
   const branchViews = [1, 2].map(() => Object.fromEntries(viewKeys.map(k =>
     [k, k === "trail" ? [] : state[k]])));
   const branchData = [null, null];
@@ -925,6 +933,32 @@
     refreshMissionControls();
   }
 
+  function simulationControlsAllowed() {
+    return state.commandTargets === 2;
+  }
+
+  function canCalibrate() {
+    const real = branchData[0];
+    return state.authenticated && state.selectedBranch === 1 && state.commandTargets === 1 &&
+      real && Date.now() - branchSeen[0] < 3000 && !(real.flags & FLAG_ARMED);
+  }
+
+  function refreshFlightCapabilities() {
+    const sim = simulationControlsAllowed();
+    for (const id of ["landBtn", "rtlBtn", "modeAutoBtn", "modeHoldBtn", "modeManualBtn", "missionControls", "navigationControls"])
+      el(id).hidden = !sim;
+    el("calibBtn").hidden = state.selectedBranch !== 1 || state.commandTargets !== 1;
+    if (state.calibrationPending && Date.now() >= state.calibrationDeadline) {
+      state.calibrationPending = false;
+      appendLog("[Calib] Chưa nhận ACK hoàn tất; kiểm tra log firmware/server trước khi thử lại.");
+    }
+    el("calibBtn").disabled = !canCalibrate() || state.calibrationPending;
+    el("calibBtn").title = "Chỉ calib khi ESP32 đã DISARM; đặt drone cố định và giữ yên.";
+    el("armBtn").disabled = el("takeoffBtn").disabled = !state.authenticated || state.calibrationPending;
+    el("flightTargetLabel").textContent = "Đích: " + (state.commandTargets === 1 ? "ESP32 THẬT" : "MÔ PHỎNG");
+    if (!sim) state.planningMode = false;
+  }
+
   function refreshMissionControls() {
     const count = state.waypoints.length;
     const planBtn = el("planMissionBtn");
@@ -934,7 +968,8 @@
       : `Lập hành trình (${count}/${MAX_WAYPOINTS})`;
     el("undoWpBtn").disabled = count === 0;
     el("clearWpBtn").disabled = count === 0;
-    el("sendMissionBtn").disabled = !(state.authenticated && count > 0);
+    el("sendMissionBtn").disabled = !(state.authenticated && count > 0 && simulationControlsAllowed());
+    refreshFlightCapabilities();
   }
 
   function clampStep(inputEl) {
@@ -985,10 +1020,32 @@
     const view = branchViews[branch - 1];
     branchData[branch - 1] = t;
     branchSeen[branch - 1] = Date.now();
-    const validPosition = Boolean(t.flags & FLAG_GPS_FIX) &&
+    const validGps = Boolean(t.flags & FLAG_GPS_FIX) &&
       Number.isInteger(t.lat_e7) && Math.abs(t.lat_e7) <= 900000000 &&
       Number.isInteger(t.lon_e7) && Math.abs(t.lon_e7) <= 1800000000;
-    if (validPosition) {
+    const localPos = Boolean(t.flags & FLAG_LOCAL_POS) &&
+      Number.isInteger(t.x_cm) && Math.abs(t.x_cm) <= 32767 &&
+      Number.isInteger(t.y_cm) && Math.abs(t.y_cm) <= 32767;
+    const validPosition = localPos || validGps;
+    if (localPos) {
+      // Optical-flow position is local cm; keep HOME at (0,0) and map through e7.
+      if (!view.homeLocked || !view.localPosValid) {
+        view.homeLatE7 = 0;
+        view.homeLonE7 = 0;
+        view.homeLocked = true;
+        view.trail = [];
+      }
+      view.localPosValid = true;
+      view.uavLatE7 = Math.max(-900000000, Math.min(900000000, Math.round(t.y_cm / CM_PER_E7_LAT)));
+      view.uavLonE7 = Math.max(-1800000000, Math.min(1800000000, Math.round(t.x_cm / CM_PER_E7_LAT)));
+    } else if (validGps) {
+      if (!view.homeLocked || view.localPosValid) {
+        view.homeLatE7 = t.lat_e7;
+        view.homeLonE7 = t.lon_e7;
+        view.homeLocked = true;
+        view.trail = [];
+      }
+      view.localPosValid = false;
       view.uavLatE7 = t.lat_e7;
       view.uavLonE7 = t.lon_e7;
     }
@@ -999,23 +1056,17 @@
     view.uavMode = t.flight_mode;
     view.uavFlags = t.flags;
 
-    // Lock the origin only after a valid fix; never move it with GPS noise.
-    if (validPosition && !view.homeLocked) {
-      view.homeLatE7 = t.lat_e7;
-      view.homeLonE7 = t.lon_e7;
-      view.homeLocked = true;
-      view.trail = [];
-    }
-
     const last = view.trail[view.trail.length - 1];
-    if (validPosition && (!last || last[0] !== t.lat_e7 || last[1] !== t.lon_e7)) {
-      view.trail.push([t.lat_e7, t.lon_e7]);
+    if (validPosition && (!last || last[0] !== view.uavLatE7 || last[1] !== view.uavLonE7)) {
+      view.trail.push([view.uavLatE7, view.uavLonE7]);
       if (view.trail.length > 400) view.trail.shift();
     }
 
     if (branch !== state.selectedBranch) return;
     for (const key of viewKeys) state[key] = view[key];
-    const [dxCm, dyCm] = e7ToCm(state.uavLatE7, state.uavLonE7, state.homeLatE7, state.homeLonE7);
+    const [gpsDxCm, gpsDyCm] = e7ToCm(state.uavLatE7, state.uavLonE7, state.homeLatE7, state.homeLonE7);
+    const dxCm = localPos ? t.x_cm : gpsDxCm;
+    const dyCm = localPos ? t.y_cm : gpsDyCm;
     const xStr = `${dxCm >= 0 ? "+" : ""}${Math.round(dxCm)}`;
     const yStr = `${dyCm >= 0 ? "+" : ""}${Math.round(dyCm)}`;
 
@@ -1038,8 +1089,8 @@
 
     const gpsFix = Boolean(t.flags & FLAG_GPS_FIX);
     const gpsBadge = el("gpsBadge");
-    gpsBadge.textContent = gpsFix ? "GPS FIX" : "NO GPS";
-    gpsBadge.className = "chip " + (gpsFix ? "gps-ok" : "gps-no");
+    gpsBadge.textContent = localPos ? "LOCAL POS" : gpsFix ? "GPS FIX" : "NO GPS";
+    gpsBadge.className = "chip " + ((localPos || gpsFix) ? "gps-ok" : "gps-no");
 
     el("satsBadge").textContent = `Sats: ${t.satellites}`;
     el("rssiBadge").textContent = `RSSI: ${t.rssi} dBm`;
@@ -1065,6 +1116,7 @@
   }
 
   function updateBranchSummaries() {
+    refreshFlightCapabilities();
     for (let i = 0; i < 2; i++) {
       const t = branchData[i];
       const age = Date.now() - branchSeen[i];
@@ -1072,12 +1124,13 @@
         ? `${branchNames[i]}: chưa có telemetry`
         : `${branchNames[i]}: ${age > 3000 ? "MẤT TELEMETRY" : "đang nhận"} · ` +
           `${(t.alt_cm / 100).toFixed(2)} m · yaw ${(t.yaw_cdeg / 100).toFixed(1)}° · ` +
-          `${t.flags & FLAG_GPS_FIX ? "GPS FIX" : "không có GPS"}`;
+          `${t.flags & FLAG_LOCAL_POS ? "LOCAL POS" : t.flags & FLAG_GPS_FIX ? "GPS FIX" : "không có GPS"}`;
     }
   }
 
-  el("branchSelect").addEventListener("change", (ev) => {
-    state.selectedBranch = Number(ev.target.value);
+  function selectBranch(branch) {
+    state.selectedBranch = branch;
+    el("branchSelect").value = String(branch);
     configureStepInputs();
     for (const key of viewKeys) state[key] = branchViews[state.selectedBranch - 1][key];
     state.targetPoint = null;
@@ -1102,7 +1155,8 @@
       el("modeBanner").className = "mode-strip";
       drawRadar();
     }
-  });
+  }
+  el("branchSelect").addEventListener("change", (ev) => selectBranch(Number(ev.target.value)));
   setInterval(updateBranchSummaries, 500);
 
   function getRadarMetrics() {
@@ -1308,24 +1362,27 @@
     }
   }
 
-  // PREPARATION ROUTING BEGIN
-  const flightCommandPaths = new Set(["arm", "takeoff", "land", "rtl", "set_mode", "goto", "waypoints"]);
+  // Each command carries its selected destination.
+  const flightCommandPaths = new Set(["arm", "takeoff", "land", "rtl", "set_mode", "goto", "waypoints", "calib"]);
   function resetCommandTargets() {
+    state.calibrationPending = false;
     state.commandTargets = 2;
     el("commandTargetsSelect").value = "2";
+    selectBranch(2);
     updateCommandTargetsNote();
   }
   function updateCommandTargetsNote() {
+    refreshFlightCapabilities();
     el("commandTargetsNote").textContent = state.commandTargets === 1
-      ? "Lệnh tiếp theo chỉ gửi tới ESP32 thật."
-      : state.commandTargets === 3 ? "Lệnh tiếp theo gửi tới CẢ ESP32 thật và PX4 mô phỏng."
-      : "Lệnh tiếp theo chỉ gửi tới PX4 mô phỏng.";
+      ? "Lệnh tiếp theo gửi tới ESP32 thật."
+      : "Lệnh tiếp theo gửi tới PX4 mô phỏng.";
     el("commandTargetsNote").style.color = state.commandTargets === 2 ? "#22C3A6" : "#F2B134";
   }
   el("commandTargetsSelect").addEventListener("change", (ev) => {
     const targets = Number(ev.target.value);
-    state.commandTargets = [1, 2, 3].includes(targets) ? targets : 2;
+    state.commandTargets = targets === 1 ? 1 : 2;
     el("commandTargetsSelect").value = String(state.commandTargets);
+    selectBranch(state.commandTargets);
     state.targetPoint = null;
     state.waypoints = [];
     refreshMissionControls();
@@ -1333,9 +1390,13 @@
     updateCommandTargetsNote();
   });
   window.addEventListener("pageshow", resetCommandTargets);
-  // PREPARATION ROUTING END
 
   async function apiPost(url, payload) {
+    const command = url.startsWith("/api/cmd/") ? url.slice(9) : "";
+    if (["land", "rtl", "set_mode", "goto", "waypoints"].includes(command) && (state.commandTargets & 1))
+      throw new Error("UAV thật chưa hỗ trợ chức năng này trên web.");
+    if (command === "calib" && !canCalibrate())
+      throw new Error("Chọn ESP32 thật và DISARM trước khi calib.");
     // Capture the chosen destination with this request; never infer it from the radar source.
     if (url.startsWith("/api/cmd/") && flightCommandPaths.has(url.slice(9)))
       payload = { ...(payload || {}), targets: state.commandTargets };
@@ -1388,9 +1449,11 @@
     state.homeLatE7 = 0;
     state.homeLonE7 = 0;
     state.homeLocked = false;
+    state.localPosValid = false;
     state.trail = [];
     for (let i = 0; i < 2; i++) {
       branchViews[i].homeLocked = false;
+      branchViews[i].localPosValid = false;
       branchViews[i].trail = [];
       branchData[i] = null;
       branchSeen[i] = 0;
@@ -1421,6 +1484,19 @@
   });
 
   el("armBtn").addEventListener("click", () => apiPost("/api/cmd/arm").catch((e) => appendLog(`[Lỗi] ${e.message}`)));
+  el("calibBtn").addEventListener("click", async () => {
+    if (!canCalibrate() || state.calibrationPending) return;
+    state.calibrationPending = true;
+    state.calibrationDeadline = Date.now() + 7000;
+    refreshFlightCapabilities();
+    appendLog("[Calib] Đang hiệu chỉnh gyro — giữ drone đứng yên, chờ ACK hoàn tất.");
+    try { await apiPost("/api/cmd/calib"); }
+    catch (e) {
+      state.calibrationPending = false;
+      refreshFlightCapabilities();
+      appendLog(`[Calib] ${e.message}`);
+    }
+  });
   el("takeoffBtn").addEventListener("click", () => {
     state.targetPoint = null;
     state.waypoints = [];
@@ -1454,7 +1530,11 @@
   });
 
   function positionSourceReady() {
-    if (state.commandTargets !== 3 && state.commandTargets !== state.selectedBranch) {
+    if (!simulationControlsAllowed()) {
+      appendLog("[Lỗi] Điều hướng vị trí chỉ dùng cho nhánh mô phỏng.");
+      return false;
+    }
+    if (state.commandTargets !== state.selectedBranch) {
       appendLog("[Lỗi] Chọn nguồn hiển thị trùng với nơi nhận lệnh trước khi chỉnh vị trí.");
       return false;
     }
@@ -1494,8 +1574,17 @@
   el("stepAltInput").addEventListener("input", updateDpadLabels);
 
   window.addEventListener("keydown", (ev) => {
-    const tag = (document.activeElement && document.activeElement.tagName) || "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !state.authenticated) return;
+    const active = document.activeElement;
+    const tag = (active && active.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+        (active && active.isContentEditable) || !state.authenticated) return;
+    if (ev.code === "Space" || ev.key === " ") {
+      ev.preventDefault(); // Prevent page scrolling and a focused button's extra click.
+      if (ev.repeat || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey ||
+          state.calibrationPending || el("armBtn").disabled) return;
+      apiPost("/api/cmd/arm").catch((e) => appendLog(`[Lỗi] ${e.message}`));
+      return;
+    }
     const k = ev.key.toLowerCase();
     const xy = clampStep(el("stepXyInput"));
     const alt = clampStep(el("stepAltInput"));
@@ -1508,6 +1597,7 @@
   });
 
   el("planMissionBtn").addEventListener("click", () => {
+    if (!simulationControlsAllowed()) return;
     state.planningMode = !state.planningMode;
     if (state.planningMode) {
       state.targetPoint = null;
@@ -1648,6 +1738,11 @@
 
   evtSrc.addEventListener("ack", (e) => {
     const a = JSON.parse(e.data);
+    if (a.cmd_type === 0x18 && a.branch === 1) {
+      state.calibrationPending = false;
+      refreshFlightCapabilities();
+      appendLog(a.status === 0 ? "[Calib] Hiệu chỉnh gyro hoàn tất." : `[Calib] Không hoàn tất: ${a.status_label}`);
+    }
     appendLog(`[${branchName(a.branch)} RX <- ACK] ${a.cmd_name} (seq=${a.cmd_seq}) -> ${a.status_label}`);
     if (a.cmd_type === 0x13 && a.status !== 0 && (a.branch || 1) === state.selectedBranch) {
       state.targetPoint = null;

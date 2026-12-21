@@ -93,8 +93,9 @@ Tài khoản demo: User `operator` / `user-demo`, UAV `uav01` / `uav-demo`.
 Toàn bộ mã tools, simulator, CLI và kiểm thử đã được bỏ theo phạm vi bàn giao;
 không còn target `make test` hoặc `make test-web`.
 
-`config/server.conf` cấu hình cổng/timeout/log; SIGHUP reload timeout, các thay đổi
-cổng/tài khoản/đường dẫn log cần restart. CSV flush mỗi mẫu, xoay file ở 64 MiB.
+`config/server.conf` cấu hình cổng/timeout/log và failsafe (`user_loss_ms`,
+`pong_loss_ms`); SIGHUP reload timeout/failsafe, các thay đổi cổng/tài khoản/đường
+dẫn log cần restart. CSV flush mỗi mẫu, xoay file ở 64 MiB.
 History TCP chỉ lấy 4096 mẫu gần nhất trong RAM. Header v1 12 byte không tương thích
 GUI Python/ESP32 cũ; hai phần client đó không bị sửa trong phạm vi server.
 Mã server Python/giao thức cũ, CMake và mẫu systemd đã được bỏ; dùng `Makefile`.

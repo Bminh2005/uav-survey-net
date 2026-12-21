@@ -18,6 +18,7 @@ enum {
     CMD_WAYPOINT,
     CMD_SET_MODE,
     CMD_ACK,
+    CMD_CALIB = 0x18,
     TELEMETRY = 0x20,
     TELEMETRY_PUSH,
     SUBSCRIBE,
@@ -30,7 +31,7 @@ enum {
     HISTORY_RES,
     EVENT = 0x50,
     BRANCH_MESSAGE = 0x60, /* USER-only: branch (1=real,2=sim), opcode, original payload */
-    ROUTED_COMMAND = 0x61, /* USER-only: target mask (real=1, sim=2, both=3), opcode, payload */
+    ROUTED_COMMAND = 0x61, /* USER-only: target (real=1 or sim=2), opcode, payload */
     ERROR_MSG = 0x7f
 };
 enum {
