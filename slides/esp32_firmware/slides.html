@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Báo cáo firmware ESP32 — UAV Survey NET</title>
+  <link rel="stylesheet" href="hust-slide.css" />
+  <link rel="stylesheet" href="firmware-slides.css" />
+</head>
+<body>
+  <main class="deck">
+    <!-- 1. Title -->
+    <section class="slide slide--title">
+      <div class="title-block">
+        <h1>Firmware ESP32 cho drone khảo sát</h1>
+        <p class="subtitle">Luồng cảm biến, bộ lọc, điều khiển và kết nối Server TCP/UDP</p>
+        <div class="members">UAV Survey NET · Báo cáo firmware ESP32 / FreeRTOS<br/>MPU6500 · PMW3901 · VL53L0X · Wi-Fi STA</div>
+      </div>
+    </section>
+
+    <!-- 2. Overview & tasks -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>1. Tổng quan firmware &amp; phân tách tác vụ</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <p class="lead">Vòng khép kín: <b>Cảm biến → Ước lượng trạng thái → Điều khiển 4 động cơ → Kết nối Server</b>. Task mạng chỉ ghi setpoint; chỉ task điều khiển được xuất PWM.</p>
+        <div class="grid-2 grid-2--wide-left">
+          <div class="flow-col">
+            <div class="flow-title">Luồng xử lý chính</div>
+            <div class="node">
+              <b>Cảm biến</b>
+              <span>MPU6500 (SPI) · PMW3901 (SPI) · VL53L0X (I2C) · ADC điện áp pin</span>
+            </div>
+            <div class="arrow-v">↓</div>
+            <div class="node soft">
+              <b>State Estimator</b>
+              <span>Mahony 6-DOF + EKF độ cao + EKF vị trí 2D; dữ liệu chia sẻ qua <span class="mono">uav_state_t</span> (mutex)</span>
+            </div>
+            <div class="arrow-v">↓</div>
+            <div class="node">
+              <b>Flight Control</b>
+              <span>Cascade PID 4 tầng · mixer · LEDC PWM 20 kHz — nhịp 250 Hz</span>
+            </div>
+            <div class="arrow-v">↓</div>
+            <div class="node dark">
+              <b>4 động cơ</b>
+              <span>Một chủ thể duy nhất ghi PWM; task khác chỉ thay đổi setpoint / đọc telemetry</span>
+            </div>
+          </div>
+          <div>
+            <div class="flow-title">Tác vụ &amp; nhịp chạy</div>
+            <table class="data-table compact">
+              <thead>
+                <tr><th>Tác vụ</th><th>Core / Ưu tiên</th><th>Nhịp</th><th>Vai trò</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><span class="mono">imu_task</span></td><td>Core 1 / 6</td><td>250 Hz</td><td>MPU6500, lọc, Mahony, predict EKF</td></tr>
+                <tr><td><span class="mono">flow_task</span></td><td>Core 0 / 5</td><td>20 Hz</td><td>PMW3901 + VL53L0X, update EKF</td></tr>
+                <tr><td><span class="mono">stabilizer_task</span></td><td>Core 1 / 7</td><td>250 Hz</td><td>PID cascade → mixer → PWM</td></tr>
+                <tr><td><span class="mono">uav_v1</span> (network)</td><td>0–1 / 4</td><td>sự kiện + 20 Hz</td><td>Wi-Fi, TCP/UDP, auth, ACK, telemetry</td></tr>
+                <tr><td><span class="mono">gyro_calib</span></td><td>theo yêu cầu / 3</td><td>1 lần</td><td>Calib gyro chạy nền, ACK hoãn</td></tr>
+              </tbody>
+            </table>
+            <div class="callout" style="margin-top: 10px;"><b>Chế độ server:</b> các task UDP debug/tuning cũ đã được loại khỏi build; chỉ còn đường mạng server, stabilizer và các task cảm biến.</div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-num">2</div>
+    </section>
+
+    <!-- 3. Sensor data flow -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>2. Luồng dữ liệu cảm biến &amp; phối hợp giữa các task</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <div class="sensor-flow">
+          <div class="flow-col">
+            <div class="flow-title">Cảm biến</div>
+            <div class="node"><b>MPU6500</b><span>Accel + gyro · SPI · 250 Hz</span></div>
+            <div class="node"><b>PMW3901</b><span>Optical flow · SPI · 20 Hz</span></div>
+            <div class="node"><b>VL53L0X</b><span>ToF độ cao · I2C · 20 Hz</span></div>
+            <div class="node"><b>ADC GPIO36</b><span>Điện áp pin 1S · đọc định kỳ</span></div>
+          </div>
+          <div class="flow-arrow-h">→</div>
+          <div class="flow-col">
+            <div class="flow-title">Tiền xử lý</div>
+            <div class="node"><b>Bù bias &amp; calib</b><span>Gyro calib 250 mẫu; accel bias online</span></div>
+            <div class="node"><b>LPF + notch</b><span>Accel α = 0,30 · gyro α = 0,40 · notch 21 Hz</span></div>
+            <div class="node"><b>Bù nghiêng / de-rotate</b><span>Dùng roll, pitch, yaw hiện tại</span></div>
+            <div class="node"><b>Cổng điều kiện</b><span>Chất lượng flow <span class="mono">squal</span>; thái độ / gyro ổn định</span></div>
+          </div>
+          <div class="flow-arrow-h">→</div>
+          <div class="flow-col">
+            <div class="flow-title">Ước lượng &amp; chia sẻ</div>
+            <div class="node"><b>Mahony 6-DOF</b><span>Roll, pitch, yaw và <span class="mono">az_world</span></span></div>
+            <div class="node"><b>EKF độ cao</b><span>z, vz · predict 50 Hz / update 20 Hz</span></div>
+            <div class="node"><b>EKF vị trí 2D</b><span>x, y, vx, vy · predict 50 Hz / update 20 Hz</span></div>
+            <div class="node soft"><b>uav_state_t</b><span>Mutex → stabilizer 250 Hz; telemetry 20 Hz</span></div>
+          </div>
+        </div>
+        <div class="callout"><b>Phối hợp:</b> IMU 250 Hz chạy Mahony và dự đoán EKF (downsample 50 Hz); flow + ToF cập nhật 20 Hz; stabilizer lấy snapshot trạng thái và setpoint qua khóa; task mạng chỉ ghi setpoint qua critical section.</div>
+        <div class="callout"><b>Hiệu năng:</b> task IMU và stabilizer giữ Core 1; flow_task ở Core 0; Wi-Fi stack ưu tiên Core 0, network task không ghim; Wi-Fi power-save tắt để giảm độ trễ.</div>
+      </div>
+      <div class="slide-num">3</div>
+    </section>
+
+    <!-- 4. Filters -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>3. Các bộ lọc tiêu biểu</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <div class="cards4">
+          <div class="filter-card">
+            <h3>Mahony 6-DOF <span class="tag">ATTITUDE</span></h3>
+            <p>Hợp nhất gyro và accel: <b>K<sub>p</sub> = 2,0; K<sub>i</sub> = 0,005</b>. Cho roll/pitch ổn định, yaw tích phân gyro; xuất <span class="mono">az_world</span> cho tầng EKF.</p>
+          </div>
+          <div class="filter-card">
+            <h3>LPF &amp; notch <span class="tag">LỌC NHIỄU RUNG</span></h3>
+            <p>Accel LPF <b>α = 0,30</b> (≈14 Hz); gyro LPF <b>α = 0,40</b> (≈20 Hz); notch tĩnh <b>21 Hz</b> cho gyro trục Z, Q = 6. Giảm nhiễu động cơ nhưng tăng trễ pha.</p>
+          </div>
+          <div class="filter-card">
+            <h3>EKF độ cao <span class="tag">z, vz</span></h3>
+            <p>Predict 50 Hz; update bằng ToF 20 Hz đã bù nghiêng. Cố ý bỏ ngõ vào accel đứng vì dễ trôi theo bias; dùng cho altitude PID.</p>
+          </div>
+          <div class="filter-card">
+            <h3>EKF vị trí 2D <span class="tag">x, y, vx, vy</span></h3>
+            <p>Predict 50 Hz từ accel ngang đã quay hệ trục; update optical flow 20 Hz đã de-rotate, lọc theo chất lượng <span class="mono">squal</span> và chỉ dùng accel khi thái độ ổn định.</p>
+          </div>
+        </div>
+        <div class="callout"><b>Calib gyro động:</b> lấy 250 mẫu @250 Hz (≈1 s), kiểm tra phương sai trước khi chấp nhận bias; nếu drone rung/chuyển động sẽ từ chối. Trạng thái ước lượng được reset khi calib hoặc khi kết nối server lại (chỉ lúc DISARM).</div>
+      </div>
+      <div class="slide-num">4</div>
+    </section>
+
+    <!-- 5. Control & setpoint -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>4. Điều khiển &amp; phối hợp nhận lệnh/setpoint</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <div class="grid-2 grid-2--wide-right">
+          <div class="flow-col">
+            <div class="flow-title">Đường setpoint</div>
+            <div class="node soft"><b>TCP command</b><span>ARM · TAKEOFF · LAND · HOLD · CALIB</span></div>
+            <div class="arrow-v">↓</div>
+            <div class="node"><b>hardware_network</b><span>Kiểm tra trạng thái · khóa <span class="mono">portMUX</span></span></div>
+            <div class="arrow-v">↓</div>
+            <div class="node"><b>drone_setpoint_t</b><span>z · vx/vy · yaw_rate · armed · x/y target</span></div>
+            <div class="arrow-v">↓ <span class="arrow-label">snapshot 250 Hz</span></div>
+            <div class="node dark"><b>flight_control_step()</b><span>Cascade PID → mixer → 4 PWM</span></div>
+          </div>
+          <div>
+            <div class="flow-title">Cascade điều khiển</div>
+            <div class="chain">
+              <span class="chip">Vị trí x,y</span><span class="arrow-h">→</span>
+              <span class="chip">Vận tốc</span><span class="arrow-h">→</span>
+              <span class="chip">Góc roll/pitch</span><span class="arrow-h">→</span>
+              <span class="chip">Rate gyro</span><span class="arrow-h">→</span>
+              <span class="chip">Mixer</span>
+            </div>
+            <div class="chain">
+              <span class="chip">Độ cao z</span><span class="arrow-h">→</span>
+              <span class="chip">Vận tốc vz</span><span class="arrow-h">→</span>
+              <span class="chip">Thrust</span>
+            </div>
+            <ul class="clean tight">
+              <li>Bù điện áp pin 1S theo điện áp tải; clamp PWM, slew rate và boost chống kẹt gần mặt đất.</li>
+              <li><b>HOLD</b> giữ vị trí x/y hiện tại; <b>LAND</b> khóa x/y, giảm z về 5 cm trong ~3 s rồi disarm.</li>
+              <li>Chỉ <b>stabilizer task</b> ghi PWM; task mạng không gọi motor/PID.</li>
+            </ul>
+            <div class="callout" style="margin-top: 8px;"><b>Ràng buộc:</b> CALIB chỉ khi DISARM; TAKEOFF chỉ khi đã ARM; RTL/GOTO/waypoint chưa hiện thực trên phần cứng → trả lỗi không hỗ trợ.</div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-num">5</div>
+    </section>
+
+    <!-- 6. TCP/UDP -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>5. Kết nối Server: TCP cho điều khiển, UDP cho telemetry</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <div class="link-banner">
+          <div class="node soft"><b>ESP32</b><span>Wi-Fi STA · DHCP · tắt power-save</span></div>
+          <div class="link-lanes">
+            <div class="lane-line lane-tcp">TCP :8080 — xác thực · lệnh · ACK · PING/PONG<small>AUTH: nonce 16 B → SHA-256(nonce ‖ key) → token; khung 12 B: 0xBEEF · ver 1 · type · seq · len</small></div>
+            <div class="lane-line lane-udp">UDP :8081 — telemetry 20 Hz<small>80 byte/gói: header 12 + session token 16 + payload 52</small></div>
+          </div>
+          <div class="node soft"><b>Server C</b><span>:8080 TCP · :8081 UDP · epoll</span></div>
+        </div>
+        <table class="data-table compact">
+          <thead>
+            <tr><th>Tiêu chí</th><th>TCP — :8080</th><th>UDP — :8081</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><b>Vai trò</b></td><td>Xác thực, gửi lệnh, ACK, heartbeat</td><td>Telemetry trạng thái bay 20 Hz</td></tr>
+            <tr><td><b>Nội dung</b></td><td><span class="mono">AUTH_REQ/RES</span>, ARM/TAKEOFF/LAND/HOLD/CALIB, <span class="mono">CMD_ACK</span>, <span class="mono">PING/PONG</span></td><td>Timestamp, độ cao, thái độ, tốc độ, pin, mode, flags, RSSI, x/y local</td></tr>
+            <tr><td><b>Cơ chế</b></td><td>Stream có thứ tự; ghép khung; ACK theo sequence; timeout 6 s</td><td>Best-effort; seq tăng dần; server đếm mất mẫu <span class="mono">lost</span></td></tr>
+            <tr><td><b>Khi lỗi</b></td><td>Mất PONG 4,5 s → server gửi LAND; mất kết nối → reconnect</td><td>Mất gói chỉ tăng lost; <b>không đóng phiên TCP</b></td></tr>
+          </tbody>
+        </table>
+        <div class="callout"><b>Vì sao tách?</b> TCP bảo đảm thứ tự/ACK cho lệnh điều khiển và xác thực; UDP nhẹ, độ trễ thấp cho telemetry 20 Hz và chấp nhận mất mẫu. Khóa phiên UDP được kiểm tra bằng <b>session token</b> + IP nguồn.</div>
+      </div>
+      <div class="slide-num">6</div>
+    </section>
+
+    <!-- 7. Telemetry & failsafe -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>6. Gói telemetry &amp; failsafe khi liên kết yếu</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <div class="grid-2 grid-2--wide-left">
+          <div>
+            <div class="flow-title">UDP telemetry — 80 byte</div>
+            <div class="tele-strip">
+              <div class="seg-hdr">Header 12 B</div>
+              <div class="seg-token">Token 16 B</div>
+              <div class="seg-payload">Telemetry 52 B</div>
+            </div>
+            <table class="data-table compact">
+              <thead><tr><th>Byte</th><th>Nội dung</th></tr></thead>
+              <tbody>
+                <tr><td>0–7</td><td><span class="mono">timestamp_ms</span> (u64)</td></tr>
+                <tr><td>16–19</td><td><span class="mono">alt_cm</span> (i32) — độ cao ToF/EKF</td></tr>
+                <tr><td>20–27</td><td>roll, pitch, yaw, heading (0,01°) — heading hiện để 0</td></tr>
+                <tr><td>28–31</td><td>ground speed (cm/s) + battery (mV)</td></tr>
+                <tr><td>32–35</td><td>mode, flags, satellites, RSSI</td></tr>
+                <tr><td>46–49</td><td><span class="mono">x_cm</span>, <span class="mono">y_cm</span> local (i16); flags bit4 bật</td></tr>
+              </tbody>
+            </table>
+            <div class="callout" style="margin-top: 8px;">Không có GPS: <span class="mono">lat/lon</span>, heading, satellites để 0; trường môi trường hiện để 0. Telemetry pin/RSSI/vị trí local được bổ sung gần đây.</div>
+          </div>
+          <div>
+            <div class="flow-title">Failsafe — hạ cánh tại chỗ</div>
+            <div class="flow-col">
+              <div class="node soft"><b>Server — mất USER</b><span>Không còn USER 5 s → gửi <span class="mono">CMD_LAND</span> qua TCP</span></div>
+              <div class="node soft"><b>Server — mất PONG</b><span>Không PONG 4,5 s (≈2 PING liên tiếp) → gửi <span class="mono">CMD_LAND</span> qua TCP</span></div>
+              <div class="node soft"><b>ESP32 — mất liên kết</b><span>Mất TCP/Wi-Fi hoặc PING &gt; 4,5 s → tự LAND cục bộ</span></div>
+              <div class="node"><b>Trình tự LAND</b><span>Khóa x/y hiện tại · giảm z 3 s → 5 cm · chờ 0,5 s · disarm</span></div>
+            </div>
+            <div class="callout" style="margin-top: 9px;"><b>An toàn:</b> chỉ tác động khi armed; không cắt động cơ ngay; tiếp tục hạ cánh dù kết nối có hồi lại.</div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-num">7</div>
+    </section>
+
+    <!-- 8. Difficulties 1 -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>7. Khó khăn thiết kế (1): real-time &amp; cảm biến</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <ul class="num-list">
+          <li><div><b>Real-time trên 2 nhân 160 MHz.</b> Vừa chạy IMU 250 Hz + điều khiển 250 Hz, vừa gánh Wi-Fi stack và mạng; phải ghim task: IMU/stabilizer Core 1, flow/mạng Core 0, ưu tiên 5/6/7 và kiểm soát jitter vòng 4 ms.</div></li>
+          <li><div><b>Chia sẻ trạng thái giữa nhiều task.</b> <span class="mono">uav_state_t</span> bảo vệ bằng mutex, setpoint bằng critical section; task mạng không được gọi motor/PID. Khóa lâu hoặc sai thứ tự dễ gây trễ/treo vòng điều khiển.</div></li>
+          <li><div><b>Nhiễu rung động cơ và trôi bias.</b> Gyro/accel bị nhiễu theo RPM; phải kết hợp LPF và notch 21 Hz, nhưng lọc càng mạnh càng tăng trễ pha. Calib gyro cần drone đứng yên; kiểm tra phương sai để từ chối mẫu rung.</div></li>
+          <li><div><b>Optical flow &amp; ToF không phải lúc nào cũng tin cậy.</b> Phụ thuộc bề mặt, ánh sáng, độ cao; cần cổng chất lượng <span class="mono">squal</span> và cổng thái độ/gyro trước khi dùng accel; Q/R của EKF phải tinh chỉnh theo thực nghiệm.</div></li>
+        </ul>
+        <div class="callout"><b>Calib gyro mất ≈1 s:</b> phải chạy worker riêng để không chặn TCP heartbeat/telemetry; ACK chỉ gửi khi calib hoàn tất.</div>
+      </div>
+      <div class="slide-num">8</div>
+    </section>
+
+    <!-- 9. Difficulties 2 -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>8. Khó khăn thiết kế (2): Wi-Fi, an toàn &amp; tài nguyên</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <ul class="num-list">
+          <li><div><b>Wi-Fi là nút cổ chai.</b> Half-duplex, jitter và mất gói; từng chạy các task UDP debug/tuning 250 Hz broadcast làm mất tới ~50% telemetry. Đã loại chúng khỏi chế độ server; UDP telemetry lỗi không được làm đứt phiên TCP.</div></li>
+          <li><div><b>Kết nối phải tự phục hồi.</b> TCP là stream nên phải ghép khung 12 byte; xử lý timeout PING/PONG, Wi-Fi đổi IP, mất mạng; socket non-blocking; backoff 1→2→4→8 s và gửi lại auth.</div></li>
+          <li><div><b>An toàn &amp; failsafe.</b> Mất liên kết không được cắt motor ngay; LAND tại chỗ; ngưỡng 4,5 s/5 s/6 s; CALIB chỉ khi DISARM; tránh vòng lặp reset khi reconnect — chỉ reset trạng thái ước lượng khi đang disarm; LED báo kết nối/calib.</div></li>
+          <li><div><b>Tài nguyên hạn chế.</b> RAM/flash nhỏ, stack task 4–6 KB, mbedTLS SHA-256, bus SPI/I2C/ADC dùng chung; giao thức fixed-point big-endian 52 B, không cấp phát động trong đường nóng và phải kiểm thử thực tế với cánh quạt tháo rời.</div></li>
+        </ul>
+        <div class="callout"><b>Thực tế:</b> chưa có digital twin đầy đủ cho board; PID, bộ lọc và ngưỡng failsafe cần tinh chỉnh dần qua log telemetry và thử nghiệm an toàn.</div>
+      </div>
+      <div class="slide-num">9</div>
+    </section>
+
+    <!-- 10. Conclusion -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>9. Kết luận</h2>
+      </div>
+      <div class="slide-body slide-body--dense">
+        <p class="lead">Firmware ESP32 được tổ chức thành 4 lớp rõ ràng: <b>cảm biến → ước lượng → điều khiển → mạng &amp; an toàn</b>.</p>
+        <ul class="clean">
+          <li><b>Ước lượng:</b> Mahony 6-DOF + LPF/notch + 2 EKF (độ cao và vị trí 2D), chia sẻ trạng thái an toàn giữa các task.</li>
+          <li><b>Điều khiển:</b> cascade PID 4 tầng ở 250 Hz, chỉ một task sở hữu PWM; HOLD/LAND dùng setpoint và khóa an toàn.</li>
+          <li><b>Mạng:</b> TCP cho xác thực/lệnh/ACK/heartbeat; UDP cho telemetry 20 Hz nhẹ, chịu mất mẫu; token phiên và sequence bảo vệ dữ liệu.</li>
+          <li><b>Đã có:</b> telemetry 20 Hz ổn định, pin/RSSI/vị trí local X/Y, calib gyro qua TCP, failsafe hạ cánh tại chỗ, LED trạng thái.</li>
+          <li><b>Giới hạn &amp; hướng tiếp theo:</b> chưa có GPS/RTL/waypoint trên phần cứng; landing đang open-loop ~3 s; cần kiểm chứng thêm trên board thật, hướng tới fusion GPS/baro, logging/OTA và tinh chỉnh tự động.</li>
+        </ul>
+        <div class="callout">Điểm cốt lõi: <b>tách lớp</b> giúp firmware vừa đủ nhanh cho vòng điều khiển, vừa đủ tin cậy và an toàn khi làm việc qua Wi-Fi.</div>
+      </div>
+      <div class="slide-num">10</div>
+    </section>
+
+    <!-- 11. End -->
+    <section class="slide slide--end"></section>
+  </main>
+</body>
+</html>
