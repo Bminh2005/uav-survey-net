@@ -812,7 +812,7 @@ uint32_t uav_client_send_targeted(uav_client_t *c, uint8_t targets, uint8_t type
     uint8_t routed[2 + 2 + UAV_MAX_WAYPOINTS * UAV_WAYPOINT_SIZE];
     char desc[192];
     uint32_t seq;
-    if (!c || targets < 1 || targets > 3 ||
+    if (!c || targets < 1 || targets > 2 ||
         !((type >= UAV_OP_CMD_TAKEOFF && type <= UAV_OP_CMD_SET_MODE) || type == UAV_OP_CMD_CALIB) ||
         size > sizeof(routed) - 2 || (size && !payload))
         return 0;
@@ -822,7 +822,7 @@ uint32_t uav_client_send_targeted(uav_client_t *c, uint8_t targets, uint8_t type
     seq = next_seq(c);
     snprintf(desc, sizeof(desc), "[TX -> TCP] %s | seq=%u | targets=%s",
              uav_proto_opcode_name(type), (unsigned)seq,
-             targets == 1 ? "REAL" : targets == 2 ? "SIM" : "REAL+SIM");
+             targets == 1 ? "REAL" : "SIM");
     return queue_push_frame(c, UAV_OP_ROUTED_COMMAND, seq, routed, size + 2, desc) == 0 ? seq : 0;
 }
 

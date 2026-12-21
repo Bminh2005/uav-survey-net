@@ -61,7 +61,7 @@ UAV_API int           uav_client_wait(uav_client_t *client, uint32_t timeout_ms)
 UAV_API int           uav_client_is_running(uav_client_t *client);
 UAV_API void          uav_client_destroy(uav_client_t *client);
 
-/* Explicit per-command routing: targets 1=real, 2=simulation, 3=both.
+/* Explicit per-command routing: targets 1=real or 2=simulation.
  * This envelope is removed by the server; firmware wire format is unchanged. */
 UAV_API uint32_t uav_client_send_targeted(uav_client_t *client, uint8_t targets,
                                          uint8_t type, const uint8_t *payload, uint32_t size);

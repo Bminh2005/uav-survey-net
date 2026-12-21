@@ -324,11 +324,10 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         error_reply(s, c, seq, ERR_BAD_FRAME, "unknown ACK sequence");
         return;
     }
-    /* PREPARATION ROUTING BEGIN: removable when commands must always target both. */
-    /* Target is carried by EACH command, never inferred from subscriptions or availability. */
+    /* Each command selects one destination, never inferred from subscriptions or availability. */
     unsigned targets = 2; /* Legacy/unwrapped commands are simulation-only. */
     if (type == ROUTED_COMMAND) {
-        if (n < 2 || p[0] < 1 || p[0] > 3 ||
+        if (n < 2 || p[0] < 1 || p[0] > 2 ||
             !((p[1] >= CMD_TAKEOFF && p[1] <= CMD_SET_MODE) || p[1] == CMD_CALIB))
             goto bad_payload;
         targets = p[0];
@@ -336,7 +335,6 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         p += 2;
         n -= 2;
     }
-    /* PREPARATION ROUTING END */
     if ((type >= CMD_TAKEOFF && type <= CMD_SET_MODE) || type == CMD_CALIB) {
         int rc = command_valid(type, p, n);
         if (rc) { error_reply(s, c, seq, rc, "command rejected"); return; }

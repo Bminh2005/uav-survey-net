@@ -671,13 +671,11 @@
           <option value="1">ESP32 thật — uav01</option>
           <option value="2" selected>PX4 mô phỏng — uav01-sim</option>
         </select></label>
-        <!-- PREPARATION ROUTING: remove this selector when operation is always simultaneous. -->
         <label>Gửi lệnh tới <select id="commandTargetsSelect" aria-label="Chế độ gửi lệnh">
-          <option value="2" selected>Chỉ mô phỏng</option>
-          <option value="1">Chỉ thật</option>
-          <option value="3">Đồng thời</option>
+          <option value="2" selected>Mô phỏng</option>
+          <option value="1">ESP32 thật</option>
         </select></label>
-        <span id="commandTargetsNote">Lệnh tiếp theo chỉ gửi tới PX4 mô phỏng.</span>
+        <span id="commandTargetsNote">Lệnh tiếp theo gửi tới PX4 mô phỏng.</span>
       </div>
       <div class="mission-dock" style="flex-wrap:wrap">
         <span id="realSummary">ESP32 thật: chưa có telemetry</span>
@@ -934,7 +932,7 @@
   }
 
   function simulationControlsAllowed() {
-    return state.selectedBranch === 2 && state.commandTargets === 2;
+    return state.commandTargets === 2;
   }
 
   function canCalibrate() {
@@ -955,8 +953,7 @@
     el("calibBtn").disabled = !canCalibrate() || state.calibrationPending;
     el("calibBtn").title = "Chỉ calib khi ESP32 đã DISARM; đặt drone cố định và giữ yên.";
     el("armBtn").disabled = el("takeoffBtn").disabled = !state.authenticated || state.calibrationPending;
-    el("flightTargetLabel").textContent = "Đích: " + (state.commandTargets === 1 ? "ESP32 THẬT" :
-      state.commandTargets === 3 ? "THẬT + MÔ PHỎNG" : "MÔ PHỎNG");
+    el("flightTargetLabel").textContent = "Đích: " + (state.commandTargets === 1 ? "ESP32 THẬT" : "MÔ PHỎNG");
     if (!sim) state.planningMode = false;
   }
 
@@ -1129,8 +1126,9 @@
     }
   }
 
-  el("branchSelect").addEventListener("change", (ev) => {
-    state.selectedBranch = Number(ev.target.value);
+  function selectBranch(branch) {
+    state.selectedBranch = branch;
+    el("branchSelect").value = String(branch);
     configureStepInputs();
     for (const key of viewKeys) state[key] = branchViews[state.selectedBranch - 1][key];
     state.targetPoint = null;
@@ -1155,7 +1153,8 @@
       el("modeBanner").className = "mode-strip";
       drawRadar();
     }
-  });
+  }
+  el("branchSelect").addEventListener("change", (ev) => selectBranch(Number(ev.target.value)));
   setInterval(updateBranchSummaries, 500);
 
   function getRadarMetrics() {
@@ -1361,26 +1360,27 @@
     }
   }
 
-  // PREPARATION ROUTING BEGIN
+  // Each command carries its selected destination.
   const flightCommandPaths = new Set(["arm", "takeoff", "land", "rtl", "set_mode", "goto", "waypoints", "calib"]);
   function resetCommandTargets() {
     state.calibrationPending = false;
     state.commandTargets = 2;
     el("commandTargetsSelect").value = "2";
+    selectBranch(2);
     updateCommandTargetsNote();
   }
   function updateCommandTargetsNote() {
     refreshFlightCapabilities();
     el("commandTargetsNote").textContent = state.commandTargets === 1
-      ? "Lệnh tiếp theo chỉ gửi tới ESP32 thật."
-      : state.commandTargets === 3 ? "Lệnh tiếp theo gửi tới CẢ ESP32 thật và PX4 mô phỏng."
-      : "Lệnh tiếp theo chỉ gửi tới PX4 mô phỏng.";
+      ? "Lệnh tiếp theo gửi tới ESP32 thật."
+      : "Lệnh tiếp theo gửi tới PX4 mô phỏng.";
     el("commandTargetsNote").style.color = state.commandTargets === 2 ? "#22C3A6" : "#F2B134";
   }
   el("commandTargetsSelect").addEventListener("change", (ev) => {
     const targets = Number(ev.target.value);
-    state.commandTargets = [1, 2, 3].includes(targets) ? targets : 2;
+    state.commandTargets = targets === 1 ? 1 : 2;
     el("commandTargetsSelect").value = String(state.commandTargets);
+    selectBranch(state.commandTargets);
     state.targetPoint = null;
     state.waypoints = [];
     refreshMissionControls();
@@ -1388,14 +1388,13 @@
     updateCommandTargetsNote();
   });
   window.addEventListener("pageshow", resetCommandTargets);
-  // PREPARATION ROUTING END
 
   async function apiPost(url, payload) {
     const command = url.startsWith("/api/cmd/") ? url.slice(9) : "";
     if (["rtl", "set_mode", "goto", "waypoints"].includes(command) && (state.commandTargets & 1))
       throw new Error("UAV thật chưa hỗ trợ chức năng này trên web.");
     if (command === "calib" && !canCalibrate())
-      throw new Error("Chọn ESP32 thật / Chỉ thật và DISARM trước khi calib.");
+      throw new Error("Chọn ESP32 thật và DISARM trước khi calib.");
     // Capture the chosen destination with this request; never infer it from the radar source.
     if (url.startsWith("/api/cmd/") && flightCommandPaths.has(url.slice(9)))
       payload = { ...(payload || {}), targets: state.commandTargets };
@@ -1533,7 +1532,7 @@
       appendLog("[Lỗi] Điều hướng vị trí chỉ dùng cho nhánh mô phỏng.");
       return false;
     }
-    if (state.commandTargets !== 3 && state.commandTargets !== state.selectedBranch) {
+    if (state.commandTargets !== state.selectedBranch) {
       appendLog("[Lỗi] Chọn nguồn hiển thị trùng với nơi nhận lệnh trước khi chỉnh vị trí.");
       return false;
     }

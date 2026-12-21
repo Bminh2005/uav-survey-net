@@ -157,4 +157,6 @@ SHA-256 và random dùng thư viện OpenSSL (`libssl-dev`, link `-lcrypto`).
 - ESP32 chỉ chấp nhận khi đã khởi tạo, có liên kết và DISARM; khi calib đang chạy, yêu cầu calib/ARM mới trả ERR_BUSY.
 - Worker gọi hàm calib gyro có sẵn. TCP heartbeat/UDP telemetry không đợi worker. ACK CMD_ACK có cmd_type=0x18 và sequence tương ứng chỉ được gửi khi worker hoàn tất: OK hoặc ERR_INTERNAL.
 - Giữ timeout chờ lệnh đủ cho hàm calib (mặc định command_ms=5000, hàm phần cứng chờ tối đa khoảng 2000 ms).
-- Đường HTTP client C: POST /api/cmd/calib với JSON {"targets":1}; SIM/BOTH bị HTTP 400. Phiên bản network-only chưa hiện thực calib từ xa, trả lỗi không hỗ trợ.
+- Đường HTTP client C: POST /api/cmd/calib với JSON {"targets":1}; SIM hoặc targets khác 1 bị HTTP 400. Phiên bản network-only chưa hiện thực calib từ xa, trả lỗi không hỗ trợ.
+
+Đích điều khiển hiện nhận targets=1 (ESP32 thật) hoặc targets=2 (mô phỏng); targets=3 bị từ chối ở HTTP, client C và server. Đăng ký nhận telemetry cả hai nguồn vẫn được giữ.

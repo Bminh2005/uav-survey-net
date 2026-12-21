@@ -781,7 +781,7 @@ static uint32_t dispatch_simple_cmd(const char *path, const char *body, size_t b
     /* Missing target defaults to SIM; malformed targets must never enable REAL. */
     if (value) {
         const char *tail = value < body + body_len ? skip_ws(value + 1, body + body_len) : value;
-        if (value >= body + body_len || *value < '1' || *value > '3' ||
+        if (value >= body + body_len || *value < '1' || *value > '2' ||
             tail >= body + body_len || (*tail != ',' && *tail != '}')) {
             *out_bad_req = 1;
             return 0;

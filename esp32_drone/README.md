@@ -178,10 +178,10 @@ Chọn cả hai mục:
 
 ```text
 Nguồn hiển thị → ESP32 thật — uav01
-Gửi lệnh tới   → Chỉ thật
+Gửi lệnh tới   → ESP32 thật
 ```
 
-Đổi nguồn hiển thị chưa đổi nơi gửi lệnh. Mặc định là **Chỉ mô phỏng**; sau khi tải lại trang hoặc kết nối lại phải kiểm tra lại lựa chọn. Không cần bật PX4 để thử riêng board thật.
+Chọn đích gửi lệnh sẽ chuyển nguồn hiển thị theo đích đó. Đổi riêng nguồn hiển thị không tự đổi đích gửi lệnh. Mặc định là **Mô phỏng**; sau khi tải lại trang hoặc kết nối lại phải kiểm tra lại lựa chọn. Không cần bật PX4 để thử riêng board thật.
 
 ## 9. Kiểm tra telemetry rồi thử lệnh
 
@@ -227,7 +227,7 @@ Mất cập nhật liên kết quá 500 ms thì disarm/đặt z_target về 0 th
 | Không xác thực | ID uav01 và provisioned key khớp tài khoản server |
 | Xác thực thành công nhưng không có telemetry trên web | UDP 8081, firewall/WSL, nguồn hiển thị |
 | UAV offline | Đúng nhánh, đúng ID, ESP32 còn kết nối |
-| Log gửi lệnh targets=SIM | Chuyển Gửi lệnh tới sang Chỉ thật |
+| Log gửi lệnh targets=SIM | Chuyển Gửi lệnh tới sang ESP32 thật |
 | ERR_BUSY | Trạng thái không cho phép lệnh, ví dụ TAKEOFF chưa ARM |
 | RTL/GOTO trả không hỗ trợ | Giới hạn firmware hiện tại |
 
@@ -280,9 +280,9 @@ Cập nhật đồng bộ server, web client C và firmware từ nhánh tích h�
 1. Server: pull nhánh tích hợp, `cd server`, `make`, chạy lại `./bin/uav_server config/server.conf`.
 2. Web C: pull, `cd user/client_c`, `make web`, chạy lại `./build/uav_gcs_web --port 8088 --web web/index.html`, tải lại trang.
 3. ESP32: pull, build và flash lại bằng cấu hình phần cứng như các bước trên.
-4. Chọn **Nguồn hiển thị: ESP32 thật** và **Gửi lệnh tới: Chỉ thật**. DISARM, đặt drone cố định và giữ yên.
+4. Chọn **Nguồn hiển thị: ESP32 thật** và **Gửi lệnh tới: ESP32 thật**. DISARM, đặt drone cố định và giữ yên.
 5. Bấm **Calib gyro** và chờ ACK hoàn tất. Nút bị khóa khi đang ARM, không có telemetry mới hoặc đang calib. Không chạy motor trong lúc calib.
 
 CMD_CALIB dùng opcode 0x18, payload rỗng và chỉ nhánh thật. Firmware gọi nguyên hàm `state_estimator_calibrate_gyro()` bằng worker riêng; heartbeat và telemetry vẫn chạy. ACK OK chỉ gửi khi hàm trả ESP_OK; ERR_INTERNAL báo hàm calib thất bại/timeout, ERR_BUSY khi đang ARM hoặc đang có calib khác. Không coi ACK OK là kết quả kiểm định độ chính xác cảm biến: vẫn phải giữ drone yên và kiểm tra số đo sau calib.
 
-Khi chọn UAV thật hoặc gửi đồng thời, web ẩn RTL, các nút mode, điều hướng và waypoint. Chế độ chỉ mô phỏng vẫn có các chức năng này. Nhãn **Đích** ở cụm lệnh bay cho biết nơi nhận lệnh; nguồn hiển thị và đích gửi vẫn là hai lựa chọn độc lập, mặc định gửi mô phỏng.
+Web có hai đích: **Mô phỏng** và **ESP32 thật**, mặc định Mô phỏng; không có chế độ gửi đồng thời. Chọn Mô phỏng sẽ chuyển sang nguồn mô phỏng và khôi phục toàn bộ RTL, AUTO/HOLD/MANUAL, GOTO bằng radar, nút di chuyển/độ cao, phím tắt và waypoint. Chọn ESP32 thật sẽ chuyển nguồn thật và ẩn các điều khiển nâng cao, giữ ARM/DISARM, TAKEOFF, LAND và calib. Nhãn **Đích** cho biết nơi nhận lệnh. Đổi riêng nguồn hiển thị không tự đổi đích.
