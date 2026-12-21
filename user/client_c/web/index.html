@@ -761,7 +761,7 @@
         </div>
 
         <div class="fsm-grid">
-          <button id="armBtn" class="fsm-btn fsm-arm flight-ctl" type="button">
+          <button id="armBtn" class="fsm-btn fsm-arm flight-ctl" type="button" title="Space: bật/tắt động cơ">
             <span id="armBtnText">Bật động cơ</span><small>ARM</small>
           </button>
           <button id="takeoffBtn" class="fsm-btn fsm-takeoff flight-ctl" type="button">
@@ -777,6 +777,8 @@
             <span>Calib gyro</span><small>DISARM ONLY</small>
           </button>
         </div>
+
+        <div class="kbd-hint"><span>Space: bật / tắt động cơ (ARM / DISARM)</span></div>
 
         <div class="mode-query-row">
           <button id="modeAutoBtn" class="flight-ctl" type="button">AUTO</button>
@@ -1572,8 +1574,17 @@
   el("stepAltInput").addEventListener("input", updateDpadLabels);
 
   window.addEventListener("keydown", (ev) => {
-    const tag = (document.activeElement && document.activeElement.tagName) || "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !state.authenticated) return;
+    const active = document.activeElement;
+    const tag = (active && active.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+        (active && active.isContentEditable) || !state.authenticated) return;
+    if (ev.code === "Space" || ev.key === " ") {
+      ev.preventDefault(); // Prevent page scrolling and a focused button's extra click.
+      if (ev.repeat || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey ||
+          state.calibrationPending || el("armBtn").disabled) return;
+      apiPost("/api/cmd/arm").catch((e) => appendLog(`[Lỗi] ${e.message}`));
+      return;
+    }
     const k = ev.key.toLowerCase();
     const xy = clampStep(el("stepXyInput"));
     const alt = clampStep(el("stepAltInput"));

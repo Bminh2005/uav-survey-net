@@ -206,6 +206,8 @@ Khi đã tháo cánh:
 
 ARM là toggle: đang tắt thì bật, đang bật thì tắt; tránh bấm liên tục. Theo hành vi DISARM của client phần cứng gốc, toggle khi đang armed có thể tắt motor cả lúc đang bay.
 
+Phím **Space** thực hiện ARM/DISARM như nút trên web, theo đích đang chọn. Mỗi lần nhấn gửi một lệnh; giữ phím không gửi lặp. Phím tắt không chạy khi đang nhập liệu, chưa xác thực hoặc đang calib.
+
 Không cần TAKEOFF để xác nhận kết nối. ACK OK chỉ xác nhận chấp nhận lệnh, không chứng minh đã hoàn thành bay hoặc hạ cánh.
 
 ## 10. Khả năng và xử lý lỗi
