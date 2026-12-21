@@ -207,6 +207,10 @@ Không cần TAKEOFF để xác nhận kết nối. ACK OK chỉ xác nhận ch�
 
 ## 10. Khả năng và xử lý lỗi
 
+Phần giao tiếp giữ phiên TCP khi một mẫu UDP gửi thất bại và thử mẫu kế tiếp ở nhịp 20 Hz. UDP dùng socket không chặn để không làm chậm heartbeat/ACK. Lỗi TCP tạm thời EAGAIN/EWOULDBLOCK/EINTR được xử lý lại trong giới hạn thời gian; lỗi thật, đóng socket, frame sai hoặc hết heartbeat vẫn kết thúc phiên.
+
+Nếu còn ngắt lặp, lấy serial log từ `Authenticated as uav01` đến `Session ended: ...` và log server cùng thời điểm. Ví dụ `UDP telemetry send failed errno=... dropped=...; TCP retained` nghĩa là lỗi gửi telemetry, còn TCP được giữ; cần kiểm tra UDP/firewall/tải Wi-Fi riêng. Log `Session ended: server closed TCP`, `server heartbeat timeout` hoặc `Wi-Fi IP changed` chỉ rõ nhánh cần kiểm tra tiếp. Không tăng timeout hay tắt failsafe phần cứng để che lỗi.
+
 Hỗ trợ ARM/DISARM, TAKEOFF, LAND, HOLD. GPS GOTO, RTL, waypoint và mode khác chưa có triển khai phần cứng, trả lỗi không hỗ trợ. Không thêm opcode CALIB/reset/PID tuning vào giao thức server.
 
 LAND ánh xạ trình tự của client phần cứng: 30 bước trong 3 giây giảm setpoint đến 5 cm, chờ 0,5 giây rồi disarm. Trạng thái landed ở đây là hoàn tất trình tự, không phải tín hiệu tiếp đất độc lập.
