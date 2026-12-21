@@ -6,7 +6,14 @@ Nhánh tích hợp: `codex/esp32-server-integration`.
 Trình duyệt → Web client C → Server ← TCP/UDP → ESP32
 ```
 
-Bản tích hợp dùng phần cứng từ `dev/esp_drone/auth` tại commit `81dbd1a`. Các file `flight_control.*`, `state_estimator.*`, `relay_autotune.h` và toàn bộ `components/` giữ nguyên nội dung nhánh phần cứng. Thêm lớp giao tiếp server và cấp setpoint đồng bộ; giữ nguyên thuật toán PID, bộ lọc, GPIO motor và lời gọi điều khiển với dt 0,004 giây.
+Bản tích hợp dùng phần cứng từ `dev/esp_drone/auth` tại commit `81dbd1a`, đồng bộ
+thêm các thay đổi mới nhất từ `betaflight_sample_fake/sample_project` cho
+`flight_control.*`, `state_estimator.*`, `components/flow_filter` và
+`components/mathtools`: PID vòng vận tốc/vị trí, deadband giữ vị trí, yaw angle
+hold, setpoint x/y, xoay vận tốc world→body, dùng vận tốc optical-flow trực tiếp
+cho vòng velocity (EKF vẫn ước lượng x/y), accel bias tự động, khóa EKF flow và
+sửa integral Mahony. Lớp giao tiếp server và cấp setpoint đồng bộ được giữ nguyên;
+giữ nguyên GPIO motor và lời gọi điều khiển với dt 0,004 giây.
 
 **Lần thử đầu tháo cánh quạt.** Bản này đã build bằng ESP-IDF 5.4.3 và kiểm thử giao tiếp server trên máy với trạng thái cảm biến giả lập; chưa xác nhận trên ESP32 vật lý.
 
@@ -196,6 +203,9 @@ Firmware chưa cung cấp GPS. Vị trí optical-flow local (`x_cm`/`y_cm`) đư
 4 byte reserved của telemetry kèm flags bit4; radar hiển thị `LOCAL POS`. `lat/lon`
 GPS và cờ GPS-fix vẫn để trống, không giả vị trí local thành GPS. Telemetry cũng gửi
 điện áp pin (`battery_mv`, client quy đổi 1S/3S) và RSSI Wi-Fi.
+Quy ước vị trí local: `+x` = tiến, `+y` = phải; `vx/vy` đưa vào vòng điều khiển
+vận tốc là vận tốc optical-flow đã xoay sang world frame, còn `x/y` vẫn lấy từ EKF
+vị trí 2D.
 
 Khi đã tháo cánh:
 
@@ -265,6 +275,14 @@ New-NetFirewallHyperVRule -Name "UAV-UDP-8081" -DisplayName "UAV UDP 8081" -Dire
 Nếu rule đã tồn tại, kiểm tra rule cũ thay vì tạo lặp lại. Nếu Windows không hỗ trợ mirrored, cần bố trí máy Linux có IP LAN truy cập được hoặc cấu hình đường mạng riêng cho cả TCP và UDP; chuyển tiếp mỗi TCP không giải quyết telemetry UDP.
 
 Tham khảo [Microsoft: WSL mirrored mode networking](https://learn.microsoft.com/windows/wsl/networking#mirrored-mode-networking).
+
+## Mô phỏng PX4 SITL
+
+Bridge PX4 nằm ở [uav_bridge_px4_sitl/README.md](uav_bridge_px4_sitl/README.md).
+Bridge xuất hiện với server như UAV `uav01-sim`, bind UDP 14540 và chủ động gửi
+heartbeat tới PX4 SITL ở UDP 14580. Cần chạy server trước bridge; sau đó có thể
+chạy PX4 SIH/Gazebo, web client và chọn nguồn **Mô phỏng**. Mock server để test
+riêng bridge nằm cùng thư mục.
 
 ## Tệp liên quan
 

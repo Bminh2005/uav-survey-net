@@ -294,6 +294,16 @@ static int on_server_readable(void)
     return process_frames();
 }
 
+static void local_rtl(const char *why)
+{
+    if (mav_get_state()->flags & 1) {
+        fprintf(stderr, "[failsafe] %s → RTL cục bộ\n", why);
+        mav_send_rtl();
+    } else {
+        fprintf(stderr, "[failsafe] %s (đang DISARM, không gửi RTL)\n", why);
+    }
+}
+
 static void on_timer(void)
 {
     uint64_t expir;
@@ -331,11 +341,15 @@ int main(int argc, char **argv)
     const char *srv_tcp = (argc > 4) ? argv[4] : "8080";
     const char *srv_udp = (argc > 5) ? argv[5] : "8081";
     const char *px4_host = (argc > 6) ? argv[6] : "127.0.0.1";
-    const char *px4_port = (argc > 7) ? argv[7] : "14540";
+    const char *px4_bind_port = (argc > 7) ? argv[7] : "14540";
     g_salt_hex = (argc > 8) ? argv[8] : "00112233445566778899aabbccddeeff";
+    char px4_remote_default[16];
+    snprintf(px4_remote_default, sizeof(px4_remote_default), "%d", atoi(px4_bind_port) + 40);
+    const char *px4_remote_port = (argc > 9) ? argv[9] : px4_remote_default;
 
-    fprintf(stderr, "uav_bridge id=%s srv=%s:%s(udp %s) px4=%s:%s\n",
-            g_device_id, srv_host, srv_tcp, srv_udp, px4_host, px4_port);
+    fprintf(stderr, "uav_bridge id=%s srv=%s:%s(udp %s) px4=%s bind:%s remote:%s\n",
+            g_device_id, srv_host, srv_tcp, srv_udp, px4_host,
+            px4_bind_port, px4_remote_port);
 
     /* 1) TCP connect + auth (blocking) */
     g_srv.fd = net_tcp_connect(srv_host, srv_tcp);
@@ -364,7 +378,7 @@ int main(int argc, char **argv)
     }
 
     /* 3) MAVLink socket tới PX4 */
-    if (mav_init(px4_host, px4_port) < 0)
+    if (mav_init(px4_host, px4_bind_port, px4_remote_port) < 0)
     {
         perror("mav_init");
         return 1;
@@ -390,6 +404,8 @@ int main(int argc, char **argv)
     epoll_add(g_timerfd, EPOLLIN);
 
     g_last_ping_ms = now_ms();
+    /* PX4 onboard UDP link only learns the partner after receiving a packet. */
+    mav_send_heartbeat();
     fprintf(stderr, "[main] UAV bridge up\n");
 
     /* 7) Event loop */
@@ -412,6 +428,7 @@ int main(int argc, char **argv)
                 if (on_server_readable() < 0)
                 {
                     fprintf(stderr, "[srv] closed/bad\n");
+                    local_rtl("mất kết nối server");
                     goto out;
                 }
             }
@@ -427,8 +444,7 @@ int main(int argc, char **argv)
         /* Watchdog: server im lặng quá lâu → RTL (failsafe) */
         if (now_ms() - g_last_ping_ms > WATCHDOG_TIMEOUT_MS)
         {
-            fprintf(stderr, "[watchdog] mất server, RTL\n");
-            mav_send_rtl();
+            local_rtl("watchdog: mất PING từ server");
             g_last_ping_ms = now_ms(); /* tránh spam RTL mỗi 500 ms */
         }
     }

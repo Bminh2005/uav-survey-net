@@ -1,0 +1,401 @@
+/* Bổ sung layout cho báo cáo firmware ESP32, giữ nguyên bảng màu HUST */
+.slide-body--dense {
+  height: 552px;
+  justify-content: center;
+  gap: 14px;
+  font-size: 19px;
+  line-height: 1.42;
+}
+
+.slide-body--dense ul.clean li {
+  margin-bottom: 9px;
+}
+
+.lead {
+  margin: 0;
+  font-size: 21px;
+  line-height: 1.45;
+  color: #374151;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 30px;
+  align-items: start;
+  width: 100%;
+}
+
+.grid-2--wide-left {
+  grid-template-columns: 1.12fr 0.88fr;
+}
+
+.grid-2--wide-right {
+  grid-template-columns: 0.86fr 1.14fr;
+}
+
+.flow-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.flow-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+}
+
+.flow-title {
+  margin-bottom: 2px;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--hust-red-dark);
+}
+
+.node {
+  border: 1px solid #e5e7eb;
+  border-left: 5px solid var(--hust-red);
+  border-radius: 8px;
+  padding: 8px 13px;
+  background: #ffffff;
+  font-size: 17px;
+  line-height: 1.32;
+}
+
+.node b {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 19px;
+  font-weight: 700;
+  color: #111827;
+}
+
+.node > span {
+  display: block;
+  font-size: 15px;
+  color: #4b5563;
+}
+
+.node.soft {
+  background: #fff6f7;
+  border-color: #fecdd3;
+  border-left-color: var(--hust-red);
+}
+
+.node.dark {
+  background: #f9fafb;
+  border-left-color: #111827;
+}
+
+.node.compact {
+  padding: 6px 11px;
+}
+
+.node.compact b {
+  font-size: 17px;
+}
+
+.node.compact span {
+  font-size: 14px;
+}
+
+.arrow-v {
+  color: var(--hust-red);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1;
+  text-align: center;
+}
+
+.arrow-label {
+  margin-left: 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #6b7280;
+}
+
+.arrow-h {
+  color: var(--hust-red);
+  font-size: 21px;
+  font-weight: 700;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 16px;
+  line-height: 1.35;
+}
+
+.data-table th {
+  padding: 7px 9px;
+  text-align: left;
+  font-weight: 700;
+  color: var(--hust-red-dark);
+  background: #fff1f2;
+  border-bottom: 2px solid var(--hust-red);
+}
+
+.data-table td {
+  padding: 6px 9px;
+  vertical-align: top;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.data-table tr:last-child td {
+  border-bottom: none;
+}
+
+.data-table.compact th,
+.data-table.compact td {
+  padding: 5px 8px;
+  font-size: 15px;
+}
+
+.data-table .mono {
+  font-family: 'DejaVu Sans Mono', Consolas, monospace;
+  font-size: 14px;
+}
+
+.callout {
+  padding: 9px 14px;
+  border-left: 5px solid var(--hust-red);
+  border-radius: 0 6px 6px 0;
+  background: #fff6f7;
+  color: #374151;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.callout b {
+  color: var(--hust-red-dark);
+}
+
+.sensor-flow {
+  display: grid;
+  grid-template-columns: 1.02fr 0.15fr 1.02fr 0.15fr 1.15fr;
+  gap: 8px;
+  align-items: stretch;
+  width: 100%;
+}
+
+.sensor-flow .node {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.flow-arrow-h {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--hust-red);
+  font-size: 28px;
+  font-weight: 700;
+}
+
+.cards4 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 15px;
+  width: 100%;
+}
+
+.filter-card {
+  padding: 11px 15px;
+  border: 1px solid #e5e7eb;
+  border-left: 5px solid var(--hust-red);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.filter-card h3 {
+  margin: 0 0 5px;
+  font-size: 19px;
+  line-height: 1.25;
+  color: var(--hust-red-dark);
+}
+
+.filter-card p {
+  margin: 0;
+  font-size: 16.5px;
+  line-height: 1.4;
+  color: #1f2937;
+}
+
+.tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fff1f2;
+  color: #a6101f;
+  font-size: 12.5px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+
+.chain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 0 10px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 9px;
+  border: 1px solid #fecdd3;
+  border-radius: 7px;
+  background: #fff6f7;
+  color: #7f1d1d;
+  font-size: 14.5px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.link-banner {
+  display: grid;
+  grid-template-columns: 0.85fr 1.4fr 0.85fr;
+  gap: 14px;
+  align-items: center;
+  width: 100%;
+}
+
+.link-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.lane-line {
+  padding: 8px 13px;
+  border-radius: 8px;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.lane-line small {
+  display: block;
+  margin-top: 2px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #4b5563;
+}
+
+.lane-tcp {
+  border: 1px solid #fecdd3;
+  border-left: 5px solid var(--hust-red);
+  background: #fff1f2;
+  color: #7f1d1d;
+}
+
+.lane-udp {
+  border: 1px solid #dbeafe;
+  border-left: 5px solid #1d4ed8;
+  background: #eff6ff;
+  color: #1e3a8a;
+}
+
+.tele-strip {
+  display: flex;
+  width: 100%;
+  margin: 2px 0 8px;
+  border-radius: 8px;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.tele-strip > div {
+  padding: 9px 8px;
+  text-align: center;
+  border-right: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+.tele-strip > div:last-child {
+  border-right: none;
+}
+
+.seg-hdr {
+  flex: 12;
+  background: #fdecee;
+  color: #a6101f;
+}
+
+.seg-token {
+  flex: 16;
+  background: #fff7ed;
+  color: #9a3412;
+}
+
+.seg-payload {
+  flex: 52;
+  background: #eff6ff;
+  color: #1e3a8a;
+}
+
+.num-list {
+  counter-reset: item;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.num-list li {
+  counter-increment: item;
+  display: grid;
+  grid-template-columns: 36px 1fr;
+  gap: 11px;
+  align-items: start;
+  font-size: 17.5px;
+  line-height: 1.4;
+}
+
+.num-list li::before {
+  content: counter(item);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--hust-red);
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.num-list b {
+  color: var(--hust-red-dark);
+}
+
+.small {
+  font-size: 14.5px;
+  color: #6b7280;
+}
+
+.mono {
+  font-family: 'DejaVu Sans Mono', Consolas, monospace;
+  font-size: 0.94em;
+}
+
+.tight {
+  gap: 6px !important;
+}
+
+.tight li {
+  margin-bottom: 7px !important;
+}

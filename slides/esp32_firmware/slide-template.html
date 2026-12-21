@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HUST Slide Template — Mục 9.2 PCA</title>
+  <link rel="stylesheet" href="hust-slide.css" />
+  <!-- KaTeX -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
+    onload="renderMathInElement(document.body, {delimiters: [{left: '$$', right: '$$', display: true}, {left: '$', right: '$', display: false}]});"></script>
+  <!-- Mermaid -->
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script>
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: 'base',
+      themeVariables: {
+        primaryColor: '#ffffff',
+        primaryBorderColor: '#ce1628',
+        primaryTextColor: '#111827',
+        lineColor: '#ce1628',
+        fontSize: '18px'
+      }
+    });
+  </script>
+</head>
+<body>
+  <main class="deck">
+    <!-- Slide 1: Title (Left-aligned in white region) -->
+    <section class="slide slide--title">
+      <div class="title-block">
+        <h1>9.2.X. Tên Mục Trình Bày</h1>
+        <p class="subtitle">Phân tích thành phần chính (PCA) — Giáo trình Mark H. Holmes</p>
+        <div class="members">Thành viên thực hiện: &lt;Tên thành viên 1&gt;, &lt;Tên thành viên 2&gt;</div>
+      </div>
+    </section>
+
+    <!-- Slide 2: Content Slide (White title in red bar, pure white body) -->
+    <section class="slide slide--content">
+      <div class="slide-header">
+        <h2>1. Nội dung chính (Ví dụ chữ to, thuần trắng)</h2>
+      </div>
+      <div class="slide-body text-lg">
+        <ul class="clean">
+          <li>Viết ít chữ, giữ cỡ chữ to rõ (24–28px) để dễ đọc khi chiếu.</li>
+          <li>Không dùng khung xám, viền đỏ hay nhãn màu thừa.</li>
+          <li>Công thức toán học gõ bằng LaTeX đánh số khớp sách:</li>
+        </ul>
+        <div class="math-clean">
+          $$P = U \Sigma V^T \tag{9.X}$$
+        </div>
+      </div>
+      <div class="slide-num">2</div>
+    </section>
+
+    <!-- Slide 3: End (Original THANK YOU image, no extra text) -->
+    <section class="slide slide--end"></section>
+  </main>
+</body>
+</html>
