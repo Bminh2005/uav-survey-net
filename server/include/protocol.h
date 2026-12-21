@@ -32,6 +32,8 @@ enum {
     EVENT = 0x50,
     BRANCH_MESSAGE = 0x60, /* USER-only: branch (1=real,2=sim), opcode, original payload */
     ROUTED_COMMAND = 0x61, /* USER-only: target (real=1 or sim=2), opcode, payload */
+    LIST_UAVS = 0x62, /* USER: list registered UAV IDs and source numbers. */
+    UAV_COMMAND = 0x63, /* USER: ID length, ID bytes, opcode, original payload. */
     ERROR_MSG = 0x7f
 };
 enum {

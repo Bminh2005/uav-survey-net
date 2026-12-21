@@ -100,3 +100,23 @@ History TCP chỉ lấy 4096 mẫu gần nhất trong RAM. Header v1 12 byte kh�
 GUI Python/ESP32 cũ; hai phần client đó không bị sửa trong phạm vi server.
 Mã server Python/giao thức cũ, CMake và mẫu systemd đã được bỏ; dùng `Makefile`.
 `practice/`, binary, cache và `.venv/` được Git bỏ qua.
+
+## Nhiều UAV theo tài khoản
+
+Server đăng ký từng dòng role=1 trong file accounts thành một UAV riêng, không còn cố định hai UAV. Giới hạn cấu hình hiện là ACCOUNT_MAX=128 tài khoản và CLIENT_MAX=128 kết nối TCP tổng cộng (USER và UAV cùng tính vào giới hạn). Thêm tài khoản bằng cơ chế cấp ID/key hiện có rồi restart server; ESP32 chỉ cần cấu hình ID và key tương ứng, không sửa thuật toán phần cứng.
+
+- Mỗi UAV có socket, token, bộ đếm UDP, ring history, worker CSV và controller riêng.
+- USER đầu tiên xếp gửi thành công lệnh hợp lệ giữ quyền của UAV đó; USER khác vẫn xem dữ liệu nhưng lệnh nhận ERR_UNAUTHORIZED. Mất kết nối/heartbeat nhả quyền. Failsafe chạy riêng cho từng UAV.
+- Hai ID cấu hình real_uav/sim_uav giữ số nguồn 1/2 để tương thích client cũ. Các tài khoản UAV khác nhận số nguồn từ 3, theo thứ tự tài khoản; dùng LIST_UAVS để tra lại sau khi restart.
+- CSV nguồn 1 giữ đường dẫn log; nguồn 2 giữ log.sim. UAV bổ sung ghi log.uav-<ID mã hóa hex>.csv, tránh ID tạo đường dẫn ngoài ý muốn. Server in ID/số nguồn/đường dẫn CSV lúc khởi động. Mỗi file được nối tiếp khi UAV reconnect, có queue/rotation riêng.
+- Giao thức phía UAV không thay đổi: AUTH v1, lệnh v1, ACK 7 byte và UDP 80 byte. Các opcode mở rộng dưới đây dành cho USER và bị server bóc trước khi gửi UAV.
+
+### Client USER chọn UAV bổ sung
+
+LIST_UAVS (0x62): yêu cầu payload rỗng. Phản hồi cùng opcode/sequence, payload [count:u8] rồi count mục [source:u8][id_length:u8][id bytes]. Chỉ liệt kê tài khoản UAV có thật, không liệt kê tài khoản USER. ID nguồn chưa dùng 1/2 có thể vắng nếu file accounts không chứa các ID mặc định.
+
+UAV_COMMAND (0x63): payload [id_length:u8][id bytes][command:u8][command payload]. Ví dụ điều khiển uav02 bằng ARM: 05 75 61 76 30 32 14. Server kiểm tra quyền và chuyển riêng opcode 0x14/payload gốc tới đúng UAV; sequence được remap như cũ. ID không tồn tại trả ERROR ERR_UAV_OFFLINE; không chuyển sang UAV khác. ACK/trạng thái/lịch sử/telemetry của nguồn bổ sung dùng BRANCH_MESSAGE (0x60), byte đầu là số nguồn do LIST_UAVS trả về. CALIB cho phép UAV bổ sung, trừ ID sim_uav được cấu hình.
+
+SUBSCRIBE vẫn có payload [source:u32 BE][rate:u8]: source=0 nhận tất cả; source khác 0 nhận riêng UAV đó. GET_STATUS/GET_HISTORY dùng cơ chế phản hồi theo nguồn như cũ, mở rộng cho registry. ROUTED_COMMAND 0x61 vẫn chỉ nhận đích cũ 1/2; gửi theo ID qua 0x63 để điều khiển các UAV bổ sung.
+
+Web C hiện có hai lựa chọn giao diện thật/mô phỏng; thay đổi này mở rộng server và API TCP USER, chưa thêm bộ chọn N UAV vào giao diện web. Client dùng UAV bổ sung cần đọc LIST_UAVS, gửi UAV_COMMAND và xử lý số nguồn tương ứng. Không gửi opcode 0x62/0x63 trực tiếp tới MCU.
