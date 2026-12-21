@@ -1,0 +1,38 @@
+# Kết nối bản phần cứng với server
+
+Bản phần cứng lấy từ `dev/esp_drone/auth`, commit `81dbd1a`. Các file `flight_control.*`, `state_estimator.*`, `relay_autotune.h` và toàn bộ `components/` giữ nguyên nội dung nhánh này. Không đổi PID, bộ lọc, GPIO motor hoặc nhịp/thuật toán của `flight_control_step()`.
+
+## Build ESP-IDF
+
+Mở ESP-IDF terminal tại `esp32_drone`:
+
+```sh
+idf.py -B build-server-hardware -D SDKCONFIG=build-server-hardware/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.hardware.defaults" menuconfig
+idf.py -B build-server-hardware build
+```
+
+Trong **UAV server connection**, tắt **Network simulation only**, bật **Use authenticated server instead of legacy UDP control**. Cấu hình SSID/password Wi-Fi, IP LAN máy server, TCP 8080, UDP 8081, ID `uav01` và provisioned key khớp server. Không dùng `host.wokwi.internal` trên board thật. Chế độ server dùng Wi-Fi STA/DHCP; không dùng IP tĩnh/SSID hardcode của đường UDP cũ.
+
+Flash chỉ khi bên phần cứng đã kiểm tra cấu hình:
+
+```sh
+idf.py -B build-server-hardware -p COM5 flash monitor
+```
+
+Thay COM5 bằng cổng thực tế. Không flash tự động trong quá trình tích hợp này. Mặc định project vẫn là network-only cho thử mạng; build phần cứng phải chọn cấu hình trên.
+
+## Điểm nối
+
+`uav_link.c` thực hiện xác thực, kết nối lại, heartbeat, ACK TCP và telemetry UDP 80 byte. `hardware_network.c` ánh xạ lệnh sang `drone_setpoint_t`; vòng stabilizer lấy bản chụp setpoint có khóa rồi gọi chính bộ điều khiển gốc. Task mạng không gọi motor/PID. Không chạy đồng thời bộ nhận điều khiển UDP 8888 với điều khiển server, tránh hai nguồn ghi đè setpoint. Tắt lựa chọn server để dùng lại đường UDP gốc.
+
+Lệnh hỗ trợ: ARM toggle (chỉ ARM tại mặt đất; nếu đã armed thì DISARM như client phần cứng gốc, kể cả đang bay); TAKEOFF đặt thẳng độ cao cấu hình (mặc định 50 cm); HOLD giữ vị trí local hiện tại; LAND dùng trình tự tương đương `drone_control.py` (30 bước/3 giây giảm setpoint đến 5 cm, chờ 0,5 giây rồi disarm). Đây là ACK chấp nhận lệnh, không phải xác nhận hoàn thành bay/hạ cánh. Telemetry landed biểu thị trình tự disarm đã kết thúc, không phải tín hiệu tiếp đất độc lập.
+
+Giữ chính sách mất liên kết của phần cứng: không cập nhật trạng thái liên kết quá `FAILSAFE_TIMEOUT_MS` (500 ms) thì disarm và đặt độ cao mục tiêu về 0. Task mạng làm mới thời điểm này trong phiên server; phát hiện phiên im lặng theo heartbeat dùng timeout 6 giây trong `uav_link.c`, nên 500 ms không phải cam kết phát hiện đứt mạng đầu-cuối trong 500 ms.
+
+Không ánh xạ GPS GOTO/RTL/waypoint sang tọa độ local optical-flow: các lệnh này trả lỗi không hỗ trợ. Không thêm opcode CALIB/reset/PID tuning vào giao thức server. Các task telemetry/debug/tuning UDP gốc được giữ như nhánh phần cứng.
+
+Web/server mặc định chỉ gửi mô phỏng. Muốn kiểm tra board `uav01`, phải chọn **chỉ thật** rõ ràng; kiểm tra nhận lệnh khi tháo cánh trước. Nếu không có GPS, tọa độ và cờ GPS-fix vẫn để trống; không dùng vị trí radar GPS làm bằng chứng cho tọa độ optical-flow local.
+
+## Kiểm tra
+
+Build ESP-IDF và các kiểm thử trên máy chỉ xác nhận biên dịch, framing, xác thực, ACK, telemetry và ánh xạ setpoint. Kiểm thử host dùng trạng thái cảm biến giả lập, không chứng minh khả năng bay hoặc hành vi trên ESP32 vật lý. Cần bên phần cứng xác nhận trên board trước khi vận hành.

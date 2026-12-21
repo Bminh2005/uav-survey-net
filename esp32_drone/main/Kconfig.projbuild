@@ -1,4 +1,10 @@
 menu "UAV server connection"
+config UAV_SERVER_CONTROL
+    bool "Use authenticated server instead of legacy UDP control"
+    default y
+    help
+        Hardware uses the server TCP/UDP protocol. Disable to retain the
+        original hardware team's UDP control and Wi-Fi initialization.
 config UAV_NETWORK_ONLY
     bool "Network simulation only (no sensors or motors)"
     default y
