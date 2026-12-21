@@ -1,13 +1,9 @@
-idf_component_register(
-    SRCS "main.c" "state_estimator.c" "flight_control.c"
-    INCLUDE_DIRS "."
-    REQUIRES 
-        drivers 
-        mpu6500 
-        driver 
-        esp_timer
-        mathtools
-        altitude_filter
-        flow_filter
-        esp_wifi nvs_flash esp_event esp_netif esp_adc
-)
+set(uav_sources "uav_link.c")
+set(uav_dependencies esp_timer esp_wifi nvs_flash esp_event esp_netif lwip mbedtls)
+if(CONFIG_UAV_NETWORK_ONLY)
+    list(APPEND uav_sources "network_main.c")
+else()
+    list(APPEND uav_sources "main.c" "hardware_network.c" "state_estimator.c" "flight_control.c")
+    list(APPEND uav_dependencies drivers mpu6500 driver mathtools altitude_filter flow_filter esp_adc)
+endif()
+idf_component_register(SRCS ${uav_sources} INCLUDE_DIRS "." REQUIRES ${uav_dependencies})

@@ -1,0 +1,3 @@
+# Build the hardware branch; configure Wi-Fi/server/account in menuconfig.
+# CONFIG_UAV_NETWORK_ONLY is not set
+CONFIG_UAV_SERVER_CONTROL=y

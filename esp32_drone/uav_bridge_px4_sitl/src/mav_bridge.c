@@ -2,6 +2,7 @@
 #include "protocol.h"
 #include "net.h"
 #include <string.h>
+#include <math.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <time.h>
@@ -20,11 +21,34 @@ static telemetry_state_t g_state;
 static mission_state_t g_mission = {0};
 static struct sockaddr_in g_px4_addr;
 static int g_px4_addr_known = 0;
-static int32_t g_current_msl_mm = 0;
-static uint64_t now_ms(void)
+static int32_t g_home_msl_mm;
+static int g_goto_result = -1;
+static uint32_t g_custom_mode;
+static uint8_t g_landed_state;
+
+/* PX4 custom_mode: main mode in bits 16..23, auto submode in bits 24..31.
+ * Wire telemetry modes: DISARMED/AUTO/HOLD/RTL/LAND/MANUAL/LANDED = 0..6. */
+static void update_flight_mode(void)
+{
+    unsigned main_mode = (g_custom_mode >> 16) & 255;
+    unsigned sub_mode = g_custom_mode >> 24;
+    g_state.flags &= (uint8_t)~4u;
+    if (!(g_state.flags & 1))
+        g_state.flight_mode = g_landed_state == MAV_LANDED_STATE_ON_GROUND ? 6 : 0;
+    else if (g_landed_state == MAV_LANDED_STATE_LANDING || (main_mode == 4 && sub_mode == 6))
+        g_state.flight_mode = 4;
+    else if (main_mode == 4 && sub_mode == 5) {
+        g_state.flight_mode = 3;
+        g_state.flags |= 4;
+    } else if ((main_mode == 4 && sub_mode == 3) || main_mode == 3)
+        g_state.flight_mode = 2;
+    else
+        g_state.flight_mode = main_mode == 4 ? 1 : 5;
+}
+static uint64_t wall_ms(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(CLOCK_REALTIME, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
 }
 
@@ -35,6 +59,10 @@ int mav_init(const char *host, const char *port)
     if (g_fd < 0)
         return -1;
     memset(&g_state, 0, sizeof(g_state));
+    g_home_msl_mm = 0;
+    g_goto_result = -1;
+    g_custom_mode = 0;
+    g_landed_state = MAV_LANDED_STATE_UNDEFINED;
     memset(&g_px4_addr, 0, sizeof(g_px4_addr));
     g_px4_addr_known = 0;
     fprintf(stderr, "[mav] bind UDP :%s, chờ PX4 gửi heartbeat tới...\n", port);
@@ -43,6 +71,7 @@ int mav_init(const char *host, const char *port)
 
 int mav_fd(void) { return g_fd; }
 const telemetry_state_t *mav_get_state(void) { return &g_state; }
+int mav_is_landed(void) { return g_landed_state == MAV_LANDED_STATE_ON_GROUND; }
 
 static void mav_send_message(const mavlink_message_t *m)
 {
@@ -94,16 +123,39 @@ void mav_poll(void)
                 continue;
             switch (msg.msgid)
             {
+            case MAVLINK_MSG_ID_HEARTBEAT:
+            {
+                mavlink_heartbeat_t heartbeat;
+                mavlink_msg_heartbeat_decode(&msg, &heartbeat);
+                if (msg.sysid != UAV_SYSID || heartbeat.autopilot != MAV_AUTOPILOT_PX4)
+                    break;
+                g_custom_mode = heartbeat.custom_mode;
+                g_state.flags = (g_state.flags & (uint8_t)~1u) |
+                    ((heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) ? 1 : 0);
+                update_flight_mode();
+                break;
+            }
+            case MAVLINK_MSG_ID_EXTENDED_SYS_STATE:
+            {
+                mavlink_extended_sys_state_t extended;
+                mavlink_msg_extended_sys_state_decode(&msg, &extended);
+                if (msg.sysid != UAV_SYSID)
+                    break;
+                g_landed_state = extended.landed_state;
+                update_flight_mode();
+                break;
+            }
             case MAVLINK_MSG_ID_GLOBAL_POSITION_INT:
             {
                 mavlink_global_position_int_t p;
                 mavlink_msg_global_position_int_decode(&msg, &p);
                 g_state.lat_e7 = p.lat;
                 g_state.lon_e7 = p.lon;
-                g_state.alt_cm = p.relative_alt / 10; // AGL cho telemetry (giữ nguyên)
-                g_current_msl_mm = p.alt;             // MSL (mm) để tính takeoff
-                g_state.heading_cdeg = (int16_t)(p.hdg / 10);
-                g_state.timestamp_ms = now_ms();
+                /* Wire/server accepts nonnegative AGL; estimator can dip below home. */
+                g_state.alt_cm = p.relative_alt > 0 ? p.relative_alt / 10 : 0;
+                g_home_msl_mm = p.alt - p.relative_alt; /* PX4 home MSL, including below-home estimates. */
+                g_state.heading_cdeg = p.hdg; /* Already centidegrees; 65535 = unknown. */
+                g_state.timestamp_ms = wall_ms();
                 break;
             }
             case MAVLINK_MSG_ID_ATTITUDE:
@@ -112,14 +164,17 @@ void mav_poll(void)
                 mavlink_msg_attitude_decode(&msg, &a);
                 g_state.roll_cdeg = DEG2CDEG(a.roll);
                 g_state.pitch_cdeg = DEG2CDEG(a.pitch);
-                g_state.yaw_cdeg = DEG2CDEG(a.yaw);
+                /* MAVLink yaw is signed radians; wire yaw is 0..35999 cdeg. */
+                int32_t yaw = DEG2CDEG(a.yaw);
+                g_state.yaw_cdeg = (uint16_t)((yaw + 36000) % 36000);
                 break;
             }
             case MAVLINK_MSG_ID_GPS_RAW_INT:
             {
                 mavlink_gps_raw_int_t g;
                 mavlink_msg_gps_raw_int_decode(&msg, &g);
-                g_state.satellites = g.satellites_visible;
+                g_state.satellites = g.satellites_visible == 255 ? 0 : g.satellites_visible;
+                g_state.flags = (g_state.flags & (uint8_t)~2u) | (g.fix_type >= 3 ? 2 : 0);
                 break;
             }
             case MAVLINK_MSG_ID_SYS_STATUS:
@@ -127,6 +182,8 @@ void mav_poll(void)
                 mavlink_sys_status_t s;
                 mavlink_msg_sys_status_decode(&msg, &s);
                 g_state.battery_mv = (uint16_t)s.voltage_battery;
+                g_state.flags = (g_state.flags & (uint8_t)~8u) |
+                    ((s.battery_remaining >= 0 && s.battery_remaining <= 20) ? 8 : 0);
                 break;
             }
             case MAVLINK_MSG_ID_VFR_HUD:
@@ -134,6 +191,20 @@ void mav_poll(void)
                 mavlink_vfr_hud_t v;
                 mavlink_msg_vfr_hud_decode(&msg, &v);
                 g_state.ground_speed_cm_s = (int16_t)(v.groundspeed * 100.0f);
+                break;
+            }
+            case MAVLINK_MSG_ID_COMMAND_ACK:
+            {
+                mavlink_command_ack_t ack;
+                mavlink_msg_command_ack_decode(&msg, &ack);
+                if (msg.sysid == UAV_SYSID && msg.compid == 1 &&
+                    ack.command == MAV_CMD_DO_REPOSITION &&
+                    (!ack.target_component || ack.target_component == UAV_COMPID) &&
+                    ack.result != MAV_RESULT_IN_PROGRESS) {
+                    g_goto_result = ack.result == MAV_RESULT_ACCEPTED ? 0 :
+                        ack.result == MAV_RESULT_TEMPORARILY_REJECTED ? 12 : 13;
+                    fprintf(stderr, "[mav] REPOSITION ACK result=%u\n", ack.result);
+                }
                 break;
             }
             case MAVLINK_MSG_ID_MISSION_REQUEST_INT:
@@ -159,17 +230,12 @@ void mav_send_arm(int arm)
 }
 void mav_send_takeoff(int32_t alt_agl_cm)
 {
-    // Tính độ cao MSL mục tiêu = MSL hiện tại + AGL mong muốn
-    // alt_agl_cm là cm, g_current_msl_mm là mm -> cần đưa về cùng đơn vị (mét)
-    float current_msl_m = g_current_msl_mm / 1000.0f;
-    float target_agl_m = alt_agl_cm / 100.0f;
-    float target_msl_m = current_msl_m + target_agl_m;
-
+    /* Same relative-home altitude as the ESP32 protocol; retain current XY/yaw. */
+    float target_msl_m = g_home_msl_mm / 1000.0f + alt_agl_cm / 100.0f;
     mavlink_message_t m;
     mavlink_msg_command_long_pack(UAV_SYSID, UAV_COMPID, &m, 1, 1,
                                   MAV_CMD_NAV_TAKEOFF, 0,
-                                  0, 0, 0, 0, 0, 0,
-                                  target_msl_m); // Gửi MSL thay vì AGL
+                                  0, 0, 0, NAN, NAN, NAN, target_msl_m);
     mav_send_message(&m);
 }
 
@@ -179,7 +245,7 @@ void mav_send_land(void)
     mavlink_msg_command_long_pack(UAV_SYSID, UAV_COMPID, &m,
                                   1, 1,
                                   MAV_CMD_NAV_LAND, 0,
-                                  0, 0, 0, 0, 0, 0, 0); /* param1..7 = 0 */
+                                  0, 0, 0, NAN, NAN, NAN, 0); /* Land at current XY. */
     mav_send_message(&m);
 }
 void mav_send_hold_mode(void)
@@ -200,17 +266,24 @@ void mav_send_rtl(void)
     mav_send_message(&m);
 }
 
-void mav_send_goto(int32_t lat_e7, int32_t lon_e7, int32_t alt_cm)
+int mav_send_goto(int32_t lat_e7, int32_t lon_e7, int32_t alt_cm)
 {
+    if (!g_px4_addr_known || !(g_state.flags & 1) || !(g_state.flags & 2) ||
+        g_landed_state != MAV_LANDED_STATE_IN_AIR)
+        return 12; /* ERR_BUSY: take off and acquire a valid position first. */
     mavlink_message_t m;
-    mavlink_msg_set_position_target_global_int_pack(
-        UAV_SYSID, UAV_COMPID, &m, (uint32_t)now_ms(), 1, 1,
-        MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-        0b0000111111111000,
-        lat_e7, lon_e7, alt_cm / 100.0f,
-        0, 0, 0, 0, 0, 0, 0, 0);
+    /* A guided reposition works in PX4 Hold. A one-shot Offboard setpoint does not. */
+    mavlink_msg_command_int_pack(UAV_SYSID, UAV_COMPID, &m, 1, 1,
+        MAV_FRAME_GLOBAL_INT, MAV_CMD_DO_REPOSITION, 0, 0,
+        -1, MAV_DO_REPOSITION_FLAGS_CHANGE_MODE, 0,
+        g_state.yaw_cdeg * (3.14159265f / 18000.0f),
+        lat_e7, lon_e7, g_home_msl_mm / 1000.0f + alt_cm / 100.0f);
+    g_goto_result = -1;
+    fprintf(stderr, "[mav] GOTO lat=%d lon=%d relative_alt=%dcm\n", lat_e7, lon_e7, alt_cm);
     mav_send_message(&m);
+    return 0;
 }
+int mav_goto_result(void) { return g_goto_result; }
 
 void mav_send_set_mode(uint8_t mode)
 {

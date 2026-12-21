@@ -1,0 +1,7 @@
+set(uav_sources "main.c" "uav_link.c")
+set(uav_dependencies esp_timer esp_wifi nvs_flash esp_event esp_netif lwip mbedtls)
+if(NOT CONFIG_UAV_NETWORK_ONLY)
+    list(APPEND uav_sources "state_estimator.c" "flight_control.c")
+    list(APPEND uav_dependencies drivers mpu6500 driver mathtools altitude_filter flow_filter esp_adc)
+endif()
+idf_component_register(SRCS ${uav_sources} INCLUDE_DIRS "." REQUIRES ${uav_dependencies})

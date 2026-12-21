@@ -168,6 +168,7 @@ static float s_gyro_bias_z = +0.0043f;
 // --- BIẾN ĐỒNG BỘ CALIB GYRO ---
 static volatile bool s_calib_requested = false;
 static volatile bool s_calib_done = false;
+static volatile bool s_reset_requested = false;
 
 // --- PINOUT PHẦN CỨNG ---
 #define I2C_SDA_PIN GPIO_NUM_21
@@ -742,6 +743,14 @@ static void sensor_monitor_task(void *pvParameters)
                 {
                     s_flow_dbg.skip++;
                 }
+                else
+                {
+                    s_flow_dbg.skip++;
+                }
+            }
+            else
+            {
+                s_flow_dbg.skip++;
             }
             else
             {
@@ -863,6 +872,11 @@ esp_err_t state_estimator_calibrate_gyro(void)
     ESP_LOGI(TAG, "Gyro Calibration OK! Bias (rad/s) -> X:%.5f, Y:%.5f, Z:%.5f",
              s_gyro_bias_x, s_gyro_bias_y, s_gyro_bias_z);
     return ESP_OK;
+}
+
+void state_estimator_request_reset(void)
+{
+    s_reset_requested = true;
 }
 
 bool state_estimator_get_state(uav_state_t *out_state)

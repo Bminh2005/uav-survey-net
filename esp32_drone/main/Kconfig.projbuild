@@ -1,0 +1,40 @@
+menu "UAV server connection"
+config UAV_SERVER_CONTROL
+    bool "Use authenticated server instead of legacy UDP control"
+    default y
+    help
+        Hardware uses the server TCP/UDP protocol. Disable to retain the
+        original hardware team's UDP control and Wi-Fi initialization.
+config UAV_NETWORK_ONLY
+    bool "Network simulation only (no sensors or motors)"
+    default y
+    help
+        Use for Wokwi and protocol tests. Disable only for the physical drone.
+config UAV_WIFI_SSID
+    string "Wi-Fi SSID (station mode)"
+    default "Wokwi-GUEST"
+config UAV_WIFI_PASSWORD
+    string "Wi-Fi password"
+    default ""
+config UAV_SERVER_HOST
+    string "Server IPv4 address or hostname"
+    default "host.wokwi.internal"
+config UAV_SERVER_TCP_PORT
+    int "Server TCP port"
+    range 1 65535
+    default 8080
+config UAV_SERVER_UDP_PORT
+    int "Server UDP port"
+    range 1 65535
+    default 8081
+config UAV_DEVICE_ID
+    string "UAV account ID"
+    default "uav01"
+config UAV_KEY_HEX
+    string "Provisioned key: 64 hex characters (demo default)"
+    default "a8c7e4367718f9fccebef091e67ee4e03c1d6b19ef1f404111e30b35384572b7"
+config UAV_TAKEOFF_CM
+    int "Default TAKEOFF height above local ground (cm)"
+    range 20 150
+    default 50
+endmenu

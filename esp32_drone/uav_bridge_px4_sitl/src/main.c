@@ -24,6 +24,8 @@ typedef struct
 } conn_t;
 
 static conn_t g_srv;
+static frame_hdr_t g_goto_request;
+static uint64_t g_goto_deadline;
 static int g_udp_srv = -1;
 static int g_epfd = -1;
 static int g_timerfd = -1;
@@ -31,6 +33,8 @@ static uint32_t g_tx_seq = 0;
 static uint64_t g_last_ping_ms = 0;
 static const char *g_device_id;
 static const char *g_secret;
+static const char *g_salt_hex;
+static uint8_t g_token[SESSION_TOKEN_LEN];
 
 static uint64_t now_ms(void)
 {
@@ -45,12 +49,12 @@ static int epoll_add(int fd, uint32_t mask)
     return epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &ev);
 }
 
-static int send_frame_tcp(uint8_t mt, const uint8_t *pl, uint32_t plen)
+static int send_frame_tcp(uint8_t mt, uint32_t seq, const uint8_t *pl, uint32_t plen)
 {
     uint8_t buf[FRAME_HDR_LEN + 2048];
     if (plen > sizeof(buf) - FRAME_HDR_LEN)
         return -1;
-    frame_pack(buf, mt, ++g_tx_seq, plen);
+    frame_pack(buf, mt, seq, plen);
     if (plen)
         memcpy(buf + FRAME_HDR_LEN, pl, plen);
     return (int)net_send_all(g_srv.fd, buf, FRAME_HDR_LEN + plen);
@@ -59,12 +63,13 @@ static int send_frame_tcp(uint8_t mt, const uint8_t *pl, uint32_t plen)
 static int send_frame_udp(uint8_t mt, const uint8_t *pl, uint32_t plen)
 {
     uint8_t buf[FRAME_HDR_LEN + 1024];
-    if (plen > sizeof(buf) - FRAME_HDR_LEN)
+    if (plen > sizeof(buf) - FRAME_HDR_LEN - SESSION_TOKEN_LEN)
         return -1;
-    frame_pack(buf, mt, ++g_tx_seq, plen);
+    frame_pack(buf, mt, ++g_tx_seq, SESSION_TOKEN_LEN + plen);
+    memcpy(buf + FRAME_HDR_LEN, g_token, SESSION_TOKEN_LEN);
     if (plen)
-        memcpy(buf + FRAME_HDR_LEN, pl, plen);
-    return (int)send(g_udp_srv, buf, FRAME_HDR_LEN + plen, MSG_NOSIGNAL);
+        memcpy(buf + FRAME_HDR_LEN + SESSION_TOKEN_LEN, pl, plen);
+    return (int)send(g_udp_srv, buf, FRAME_HDR_LEN + SESSION_TOKEN_LEN + plen, MSG_NOSIGNAL);
 }
 
 /* -------- Auth (blocking, trước event loop) -------- */
@@ -107,12 +112,18 @@ static int do_auth(int fd)
     if (recv_all_blocking(fd, nonce, sizeof(nonce), 5000) < 0)
         return -4;
 
-    uint8_t digest[DIGEST_LEN];
-    sha256_concat(nonce, NONCE_LEN, g_secret, strlen(g_secret), digest);
+    uint8_t salt[16], key[DIGEST_LEN], digest[DIGEST_LEN];
+    if (strlen(g_salt_hex) != 32 || strspn(g_salt_hex, "0123456789abcdefABCDEF") != 32)
+        return -5;
+    for (size_t i = 0; i < sizeof(salt); i++)
+        if (sscanf(g_salt_hex + 2*i, "%2hhx", &salt[i]) != 1)
+            return -5;
+    sha256_concat(salt, sizeof(salt), g_secret, strlen(g_secret), key);
+    sha256_concat(nonce, NONCE_LEN, key, sizeof(key), digest);
 
     uint8_t pl[2 + 255 + DIGEST_LEN];
     size_t idl = strlen(g_device_id);
-    if (idl > 255)
+    if (!idl || idl > 31)
         return -5;
     pl[0] = ROLE_UAV;
     pl[1] = (uint8_t)idl;
@@ -130,7 +141,7 @@ static int do_auth(int fd)
         return -7;
     if (frame_unpack(hdr, sizeof(hdr), &h) < 0)
         return -8;
-    if (h.msg_type != MT_AUTH_RES)
+    if (h.msg_type != MT_AUTH_RES || h.seq != g_tx_seq)
         return -9;
 
     uint8_t resp[2 + SESSION_TOKEN_LEN];
@@ -145,7 +156,10 @@ static int do_auth(int fd)
         fprintf(stderr, "[auth] server từ chối, status=%u\n", status);
         return -12;
     }
-    fprintf(stderr, "[auth] OK (token=%02x%02x...)\n", resp[2], resp[3]);
+    if (h.payload_len != sizeof(resp))
+        return -13;
+    memcpy(g_token, resp + 2, sizeof(g_token));
+    fprintf(stderr, "[auth] OK id=%s\n", g_device_id);
     return 0;
 }
 
@@ -156,7 +170,7 @@ static void send_cmd_ack(const frame_hdr_t *req, uint16_t status)
     put_u16(pl, 0, status);
     pl[2] = req->msg_type;
     put_u32(pl, 3, req->seq);
-    send_frame_tcp(MT_CMD_ACK, pl, sizeof(pl));
+    send_frame_tcp(MT_CMD_ACK, req->seq, pl, sizeof(pl));
 }
 
 static void handle_msg(const frame_hdr_t *h, const uint8_t *p)
@@ -164,21 +178,17 @@ static void handle_msg(const frame_hdr_t *h, const uint8_t *p)
     switch (h->msg_type)
     {
     case MT_PING:
+        if (h->payload_len != 0)
+            break;
         g_last_ping_ms = now_ms();
-        send_frame_tcp(MT_PONG, NULL, 0);
+        send_frame_tcp(MT_PONG, h->seq, NULL, 0);
         break;
 
     case MT_CMD_TAKEOFF:
     {
-        int32_t cur_alt_cm = mav_get_state()->alt_cm;
-        int32_t target_cm = cur_alt_cm + 500;
-        if (target_cm < 1000)
-            target_cm = 1000;
-        fprintf(stderr, "[cmd] TAKEOFF cur=%d cm (%.2fm), target=%d cm (%.2fm)\n",
-                cur_alt_cm, cur_alt_cm / 100.0, target_cm, target_cm / 100.0);
-        mav_send_hold_mode();
-        mav_send_arm(1);
-        mav_send_takeoff(target_cm);
+        if (!(mav_get_state()->flags & 1) || !mav_is_landed()) { send_cmd_ack(h, 12); break; }
+        /* Match CONFIG_UAV_TAKEOFF_CM=50 in current ESP32 firmware. */
+        mav_send_takeoff(50);
         send_cmd_ack(h, 0);
         break;
     }
@@ -193,19 +203,20 @@ static void handle_msg(const frame_hdr_t *h, const uint8_t *p)
         break;
 
     case MT_CMD_ARM:
+        if (!mav_is_landed()) { send_cmd_ack(h, 12); break; }
         mav_send_hold_mode(); /* đảm bảo không ở MISSION mode */
         mav_send_heartbeat(); /* refresh gcs_connection_lost ngay trước arm */
-        mav_send_arm(1);
+        mav_send_arm(!(mav_get_state()->flags & 1)); /* ESP32 ARM toggles. */
         send_cmd_ack(h, 0);
         break;
     case MT_CMD_GOTO:
-        if (h->payload_len >= 12)
+        if (h->payload_len != 12) { send_cmd_ack(h, 7); break; }
+        if (g_goto_deadline) { send_cmd_ack(h, 12); break; }
         {
-            mav_send_goto(get_i32(p, 0), get_i32(p, 4), get_i32(p, 8));
-            send_cmd_ack(h, 0);
+            int rc = mav_send_goto(get_i32(p, 0), get_i32(p, 4), get_i32(p, 8));
+            if (rc) send_cmd_ack(h, (uint16_t)rc);
+            else { g_goto_request = *h; g_goto_deadline = now_ms() + 2000; }
         }
-        else
-            send_cmd_ack(h, 1);
         break;
 
     case MT_CMD_SET_MODE:
@@ -298,6 +309,13 @@ static void on_timer(void)
         last_hb_ms = now;
     }
 
+    if (g_goto_deadline) {
+        int result = mav_goto_result();
+        if (result >= 0 || now >= g_goto_deadline) {
+            send_cmd_ack(&g_goto_request, result >= 0 ? (uint16_t)result : 12);
+            g_goto_deadline = 0;
+        }
+    }
     uint8_t tele[TELEMETRY_PAYLOAD_LEN];
     mav_build_telemetry_payload(tele);
     send_frame_udp(MT_TELEMETRY, tele, TELEMETRY_PAYLOAD_LEN);
@@ -307,13 +325,14 @@ int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
 
-    g_device_id = (argc > 1) ? argv[1] : "uav-demo-1";
-    g_secret = (argc > 2) ? argv[2] : "s3cr3t";
+    g_device_id = (argc > 1) ? argv[1] : "uav01-sim";
+    g_secret = (argc > 2) ? argv[2] : "sim-demo";
     const char *srv_host = (argc > 3) ? argv[3] : "127.0.0.1";
     const char *srv_tcp = (argc > 4) ? argv[4] : "8080";
     const char *srv_udp = (argc > 5) ? argv[5] : "8081";
     const char *px4_host = (argc > 6) ? argv[6] : "127.0.0.1";
     const char *px4_port = (argc > 7) ? argv[7] : "14540";
+    g_salt_hex = (argc > 8) ? argv[8] : "00112233445566778899aabbccddeeff";
 
     fprintf(stderr, "uav_bridge id=%s srv=%s:%s(udp %s) px4=%s:%s\n",
             g_device_id, srv_host, srv_tcp, srv_udp, px4_host, px4_port);
