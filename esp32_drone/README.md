@@ -285,6 +285,6 @@ Cập nhật đồng bộ server, web client C và firmware từ nhánh tích h�
 
 CMD_CALIB dùng opcode 0x18, payload rỗng và chỉ nhánh thật. Firmware gọi nguyên hàm `state_estimator_calibrate_gyro()` bằng worker riêng; heartbeat và telemetry vẫn chạy. ACK OK chỉ gửi khi hàm trả ESP_OK; ERR_INTERNAL báo hàm calib thất bại/timeout, ERR_BUSY khi đang ARM hoặc đang có calib khác. Không coi ACK OK là kết quả kiểm định độ chính xác cảm biến: vẫn phải giữ drone yên và kiểm tra số đo sau calib.
 
-Web có hai đích: **Mô phỏng** và **ESP32 thật**, mặc định Mô phỏng; không có chế độ gửi đồng thời. Chọn Mô phỏng sẽ chuyển sang nguồn mô phỏng và khôi phục toàn bộ RTL, AUTO/HOLD/MANUAL, GOTO bằng radar, nút di chuyển/độ cao, phím tắt và waypoint. Chọn ESP32 thật sẽ chuyển nguồn thật và ẩn các điều khiển nâng cao, giữ ARM/DISARM, TAKEOFF, LAND và calib. Nhãn **Đích** cho biết nơi nhận lệnh. Đổi riêng nguồn hiển thị không tự đổi đích.
+Web có hai đích: **Mô phỏng** và **ESP32 thật**, mặc định Mô phỏng; không có chế độ gửi đồng thời. Chọn Mô phỏng sẽ chuyển sang nguồn mô phỏng và khôi phục toàn bộ RTL, AUTO/HOLD/MANUAL, GOTO bằng radar, nút di chuyển/độ cao, phím tắt và waypoint. Chọn ESP32 thật sẽ chuyển nguồn thật và ẩn các điều khiển nâng cao, giữ ARM/DISARM, TAKEOFF và calib (LAND chưa được mở cho phần cứng trên web). Nhãn **Đích** cho biết nơi nhận lệnh. Đổi riêng nguồn hiển thị không tự đổi đích.
 
 LED xanh GPIO2 nháy 2 lần khi ESP32 xác thực server thành công (nếu đang DISARM thì reset trạng thái ước lượng, không reboot MCU) và nháy 3 lần khi nhận lệnh CMD_CALIB hợp lệ.

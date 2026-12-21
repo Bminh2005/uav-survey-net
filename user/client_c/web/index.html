@@ -943,7 +943,7 @@
 
   function refreshFlightCapabilities() {
     const sim = simulationControlsAllowed();
-    for (const id of ["rtlBtn", "modeAutoBtn", "modeHoldBtn", "modeManualBtn", "missionControls", "navigationControls"])
+    for (const id of ["landBtn", "rtlBtn", "modeAutoBtn", "modeHoldBtn", "modeManualBtn", "missionControls", "navigationControls"])
       el(id).hidden = !sim;
     el("calibBtn").hidden = state.selectedBranch !== 1 || state.commandTargets !== 1;
     if (state.calibrationPending && Date.now() >= state.calibrationDeadline) {
@@ -1391,7 +1391,7 @@
 
   async function apiPost(url, payload) {
     const command = url.startsWith("/api/cmd/") ? url.slice(9) : "";
-    if (["rtl", "set_mode", "goto", "waypoints"].includes(command) && (state.commandTargets & 1))
+    if (["land", "rtl", "set_mode", "goto", "waypoints"].includes(command) && (state.commandTargets & 1))
       throw new Error("UAV thật chưa hỗ trợ chức năng này trên web.");
     if (command === "calib" && !canCalibrate())
       throw new Error("Chọn ESP32 thật và DISARM trước khi calib.");
