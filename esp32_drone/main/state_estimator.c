@@ -96,7 +96,7 @@ static void gyro_notch_update(float throttle, float fs)
 // --- BIAS ACCEL WORLD (online tunable qua pid_tune) ---
 static float s_acc_bias_x = 0.0334;
 static float s_acc_bias_y = 0.0141;
-static bool s_acc_bias_auto = true; // true = low-pass tự động, false = giữ manual
+static bool s_acc_bias_auto = false; // true = low-pass tự động, false = giữ manual
 static bool s_acc_bias_init = true;
 static flow_debug_t s_flow_dbg = {0};
 
@@ -315,22 +315,6 @@ static void mpu6500_read_task(void *pvParameters)
             last_time = now;
             if (dt <= 0.0f || dt > 0.05f)
                 dt = 0.004f; // 250Hz
-
-            if (s_reset_requested)
-            {
-                s_reset_requested = false;
-                mahony_init();
-                altitude_filter_init(0.0f);
-                flow_filter_init();
-                if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(10)) == pdTRUE)
-                {
-                    bool init_flag = s_uav_state.is_initialized;
-                    memset(&s_uav_state, 0, sizeof(uav_state_t));
-                    s_uav_state.is_initialized = init_flag;
-                    xSemaphoreGive(s_state_mutex);
-                }
-                ESP_LOGI(TAG, "State estimate reset (server connection)");
-            }
 
             // CALIB GYRO ĐỘNG (250 MẪU ~ 1.0 GIÂY) + KIỂM TRA PHƯƠNG SAI
             if (s_calib_requested)
@@ -759,6 +743,14 @@ static void sensor_monitor_task(void *pvParameters)
                 {
                     s_flow_dbg.skip++;
                 }
+                else
+                {
+                    s_flow_dbg.skip++;
+                }
+            }
+            else
+            {
+                s_flow_dbg.skip++;
             }
             else
             {
