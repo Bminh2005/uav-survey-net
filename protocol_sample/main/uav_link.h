@@ -11,4 +11,7 @@ void uav_telemetry(uint8_t payload[52]);
 /* Deferred calibration: ACK is emitted only after the worker completes. */
 #define UAV_COMMAND_PENDING UINT16_MAX
 bool uav_calibration_result(uint16_t *status);
+/* Optional application callbacks; weak no-op defaults live in uav_link.c. */
+void uav_link_connected(void);
+void uav_status_led_blink(unsigned count);
 #endif

@@ -153,6 +153,7 @@ SHA-256 và random dùng thư viện OpenSSL (`libssl-dev`, link `-lcrypto`).
 ## CMD_CALIB: hiệu chỉnh gyro ESP32 (0x18)
 
 - USER gửi qua ROUTED_COMMAND, targets=1, inner opcode=0x18, payload rỗng.
+  Server từ chối toàn bộ lệnh (ERR_BAD_FRAME) nếu targets khác 1.
 - Server kiểm tra payload, quản lý pending/sequence như các lệnh khác. Nhánh mô phỏng trả ERR_UNKNOWN_TYPE, không chuyển opcode mới tới bridge PX4.
 - ESP32 chỉ chấp nhận khi đã khởi tạo, có liên kết và DISARM; khi calib đang chạy, yêu cầu calib/ARM mới trả ERR_BUSY.
 - Worker gọi hàm calib gyro có sẵn. TCP heartbeat/UDP telemetry không đợi worker. ACK CMD_ACK có cmd_type=0x18 và sequence tương ứng chỉ được gửi khi worker hoàn tất: OK hoặc ERR_INTERNAL.

@@ -17,12 +17,38 @@
 #include "flight_control.h"
 #include "sdkconfig.h"
 #include "hardware_network.h"
+#include "uav_link.h"
 
 static const char *TAG = "MAIN_SYSTEM";
 
 // === LED TRẠNG THÁI (đèn xanh trên board ESP32) ===
 // Nếu board của bạn có LED xanh ở GPIO khác, đổi số này.
 #define STATUS_LED_GPIO GPIO_NUM_2
+
+static TaskHandle_t s_status_led_task = NULL;
+
+static void status_led_blink_task(void *arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        uint32_t count = 0;
+        xTaskNotifyWait(0, 0xFFFFFFFFu, &count, portMAX_DELAY);
+        for (uint32_t i = 0; i < count; i++)
+        {
+            gpio_set_level(STATUS_LED_GPIO, 1);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            gpio_set_level(STATUS_LED_GPIO, 0);
+            vTaskDelay(pdMS_TO_TICKS(150));
+        }
+    }
+}
+
+void uav_status_led_blink(unsigned count)
+{
+    if (s_status_led_task && count)
+        xTaskNotify(s_status_led_task, (uint32_t)count, eSetValueWithOverwrite);
+}
 
 static void status_led_init(void)
 {
@@ -35,6 +61,8 @@ static void status_led_init(void)
     };
     gpio_config(&io);
     gpio_set_level(STATUS_LED_GPIO, 0);
+    if (xTaskCreate(status_led_blink_task, "status_led", 2048, NULL, 2, &s_status_led_task) != pdPASS)
+        s_status_led_task = NULL;
 }
 
 #ifndef CONFIG_UAV_SERVER_CONTROL

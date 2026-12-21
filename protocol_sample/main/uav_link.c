@@ -156,6 +156,8 @@ __attribute__((weak)) bool uav_calibration_result(uint16_t *status) {
     (void)status;
     return false;
 }
+__attribute__((weak)) void uav_link_connected(void) {}
+__attribute__((weak)) void uav_status_led_blink(unsigned count) { (void)count; }
 static int send_ack(int tcp, uint8_t type, uint32_t seq, uint16_t status) {
     uint8_t ack[7];
     put16(ack, status); ack[2] = type; put32(ack + 3, seq);
@@ -263,6 +265,8 @@ static void network_task(void *arg) {
         uint8_t token[16];
         int tcp = connect_server(&address), udp = -1;
         if (tcp >= 0 && !authenticate(tcp, token)) {
+            uav_status_led_blink(2);
+            uav_link_connected();
             udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             if (udp >= 0) {
                 /* Do not let telemetry congestion stall TCP heartbeat/ACK. */

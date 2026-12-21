@@ -54,6 +54,23 @@ void uav_link_alive(bool alive) {
     portEXIT_CRITICAL(&guard);
 }
 
+void uav_link_connected(void) {
+    bool reset = false;
+    portENTER_CRITICAL(&guard);
+    /* Only reset a grounded, disarmed UAV; never disturb an armed flight. */
+    if (target && !target->armed && calibration_state == CALIB_IDLE) {
+        target->z_target = 0;
+        target->vx_target = target->vy_target = target->yaw_rate_target = 0;
+        target->motor_test_active = false;
+        target->pos_target_valid = false;
+        landing = false;
+        landed = false;
+        reset = true;
+    }
+    portEXIT_CRITICAL(&guard);
+    if (reset) state_estimator_request_reset();
+}
+
 uint16_t uav_command(uint8_t type, const uint8_t *p, uint32_t n) {
     if (type == 0x18) {
         portENTER_CRITICAL(&guard);
@@ -69,6 +86,7 @@ uint16_t uav_command(uint8_t type, const uint8_t *p, uint32_t n) {
             portEXIT_CRITICAL(&guard);
             return 13;
         }
+        uav_status_led_blink(3);
         return UAV_COMMAND_PENDING;
     }
     uint16_t status = 0;

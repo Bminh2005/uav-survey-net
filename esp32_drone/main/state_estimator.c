@@ -168,6 +168,7 @@ static float s_gyro_bias_z = +0.0043f;
 // --- BIẾN ĐỒNG BỘ CALIB GYRO ---
 static volatile bool s_calib_requested = false;
 static volatile bool s_calib_done = false;
+static volatile bool s_reset_requested = false;
 
 // --- PINOUT PHẦN CỨNG ---
 #define I2C_SDA_PIN GPIO_NUM_21
@@ -314,6 +315,22 @@ static void mpu6500_read_task(void *pvParameters)
             last_time = now;
             if (dt <= 0.0f || dt > 0.05f)
                 dt = 0.004f; // 250Hz
+
+            if (s_reset_requested)
+            {
+                s_reset_requested = false;
+                mahony_init();
+                altitude_filter_init(0.0f);
+                flow_filter_init();
+                if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(10)) == pdTRUE)
+                {
+                    bool init_flag = s_uav_state.is_initialized;
+                    memset(&s_uav_state, 0, sizeof(uav_state_t));
+                    s_uav_state.is_initialized = init_flag;
+                    xSemaphoreGive(s_state_mutex);
+                }
+                ESP_LOGI(TAG, "State estimate reset (server connection)");
+            }
 
             // CALIB GYRO ĐỘNG (250 MẪU ~ 1.0 GIÂY) + KIỂM TRA PHƯƠNG SAI
             if (s_calib_requested)
@@ -863,6 +880,11 @@ esp_err_t state_estimator_calibrate_gyro(void)
     ESP_LOGI(TAG, "Gyro Calibration OK! Bias (rad/s) -> X:%.5f, Y:%.5f, Z:%.5f",
              s_gyro_bias_x, s_gyro_bias_y, s_gyro_bias_z);
     return ESP_OK;
+}
+
+void state_estimator_request_reset(void)
+{
+    s_reset_requested = true;
 }
 
 bool state_estimator_get_state(uav_state_t *out_state)

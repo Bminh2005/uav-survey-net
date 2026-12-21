@@ -90,6 +90,7 @@ esp_err_t state_estimator_init(void);
 void battery_adc_init(void);
 float battery_read_voltage(void);
 esp_err_t state_estimator_calibrate_gyro(void);
+void state_estimator_request_reset(void);
 bool state_estimator_get_state(uav_state_t *out_state);
 bool state_estimator_get_raw(uav_raw_t *out_raw);
 void state_estimator_set_notch(float frot_max_hz, float q, int enable);

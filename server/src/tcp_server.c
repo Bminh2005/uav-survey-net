@@ -335,6 +335,10 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         p += 2;
         n -= 2;
     }
+    if (type == CMD_CALIB && targets != 1) {
+        error_reply(s, c, seq, ERR_BAD_FRAME, "calibration targets real UAV only");
+        return;
+    }
     if ((type >= CMD_TAKEOFF && type <= CMD_SET_MODE) || type == CMD_CALIB) {
         int rc = command_valid(type, p, n);
         if (rc) { error_reply(s, c, seq, rc, "command rejected"); return; }
