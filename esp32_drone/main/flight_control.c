@@ -139,11 +139,11 @@ void flight_control_init(void)
     pid_angle_roll = (pid_t){.kp = 3.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 80.0f};
     pid_angle_pitch = (pid_t){.kp = 3.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 80.0f};
     // ============ TẦNG 2: VELOCITY PID (POS HOLD OPTICAL FLOW) ============
-    pid_vel_x = (pid_t){.kp = 16.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 10.0f};
-    pid_vel_y = (pid_t){.kp = 16.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 10.0f};
+    pid_vel_x = (pid_t){.kp = 12.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 10.0f};
+    pid_vel_y = (pid_t){.kp = 12.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 10.0f};
     // ============ TẦNG 1.5: POSITION PID (KÉO VỀ ĐIỂM XUẤT PHÁT) ============
-    pid_pos_x = (pid_t){.kp = 1.3f, .ki = 0.02f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.35f};
-    pid_pos_y = (pid_t){.kp = 1.3f, .ki = 0.02f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.35f};
+    pid_pos_x = (pid_t){.kp = 1.2f, .ki = 0.01f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.35f};
+    pid_pos_y = (pid_t){.kp = 1.2f, .ki = 0.01f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.35f};
     // ============ TẦNG ALT ============
     // pid_alt_pos = (pid_t){.kp = 0.20f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 0.15f};
     pid_alt_pos = (pid_t){.kp = 0.30f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 0.12f};
@@ -399,15 +399,15 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
                 }
             }
         }
-        // Vị trí → vận tốc mục tiêu, kèm deadband ±0.8cm để không rung quanh đích
+        // Vị trí → vận tốc mục tiêu, kèm deadband ±0.5cm để không rung quanh đích
         float pos_vx = pid_compute(&pid_pos_x, s_pos_ref_x, state->x, dt);
         float pos_vy = pid_compute(&pid_pos_y, s_pos_ref_y, state->y, dt);
-        if (fabsf(s_pos_ref_x - state->x) < 0.008f)
+        if (fabsf(s_pos_ref_x - state->x) < 0.005f)
         {
             pos_vx = 0.0f;
             pid_reset(&pid_pos_x);
         }
-        if (fabsf(s_pos_ref_y - state->y) < 0.008f)
+        if (fabsf(s_pos_ref_y - state->y) < 0.005f)
         {
             pos_vy = 0.0f;
             pid_reset(&pid_pos_y);

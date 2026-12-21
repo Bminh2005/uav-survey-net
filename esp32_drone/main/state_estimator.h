@@ -30,8 +30,8 @@ typedef struct
     float x;          // m (Position X)
     float y;          // m (Position Y)
     float z;          // m (Altitude ToF)
-    float vx;         // m/s (Velocity X)
-    float vy;         // m/s (Velocity Y)
+    float vx;         // m/s (World-frame flow velocity X, for velocity control)
+    float vy;         // m/s (World-frame flow velocity Y, for velocity control)
     float vz;         // m/s (Velocity Z)
     float ax_world;   // m/s² (World accel X) - diagnostic
     float ay_world;   // m/s² (World accel Y) - diagnostic

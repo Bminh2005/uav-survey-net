@@ -6,7 +6,14 @@ Nhánh tích hợp: `codex/esp32-server-integration`.
 Trình duyệt → Web client C → Server ← TCP/UDP → ESP32
 ```
 
-Bản tích hợp dùng phần cứng từ `dev/esp_drone/auth` tại commit `81dbd1a`. Các file `flight_control.*`, `state_estimator.*`, `relay_autotune.h` và toàn bộ `components/` giữ nguyên nội dung nhánh phần cứng. Thêm lớp giao tiếp server và cấp setpoint đồng bộ; giữ nguyên thuật toán PID, bộ lọc, GPIO motor và lời gọi điều khiển với dt 0,004 giây.
+Bản tích hợp dùng phần cứng từ `dev/esp_drone/auth` tại commit `81dbd1a`, đồng bộ
+thêm các thay đổi mới nhất từ `betaflight_sample_fake/sample_project` cho
+`flight_control.*`, `state_estimator.*`, `components/flow_filter` và
+`components/mathtools`: PID vòng vận tốc/vị trí, deadband giữ vị trí, yaw angle
+hold, setpoint x/y, xoay vận tốc world→body, dùng vận tốc optical-flow trực tiếp
+cho vòng velocity (EKF vẫn ước lượng x/y), accel bias tự động, khóa EKF flow và
+sửa integral Mahony. Lớp giao tiếp server và cấp setpoint đồng bộ được giữ nguyên;
+giữ nguyên GPIO motor và lời gọi điều khiển với dt 0,004 giây.
 
 **Lần thử đầu tháo cánh quạt.** Bản này đã build bằng ESP-IDF 5.4.3 và kiểm thử giao tiếp server trên máy với trạng thái cảm biến giả lập; chưa xác nhận trên ESP32 vật lý.
 
@@ -196,6 +203,9 @@ Firmware chưa cung cấp GPS. Vị trí optical-flow local (`x_cm`/`y_cm`) đư
 4 byte reserved của telemetry kèm flags bit4; radar hiển thị `LOCAL POS`. `lat/lon`
 GPS và cờ GPS-fix vẫn để trống, không giả vị trí local thành GPS. Telemetry cũng gửi
 điện áp pin (`battery_mv`, client quy đổi 1S/3S) và RSSI Wi-Fi.
+Quy ước vị trí local: `+x` = tiến, `+y` = phải; `vx/vy` đưa vào vòng điều khiển
+vận tốc là vận tốc optical-flow đã xoay sang world frame, còn `x/y` vẫn lấy từ EKF
+vị trí 2D.
 
 Khi đã tháo cánh:
 
@@ -266,6 +276,14 @@ Nếu rule đã tồn tại, kiểm tra rule cũ thay vì tạo lặp lại. N�
 
 Tham khảo [Microsoft: WSL mirrored mode networking](https://learn.microsoft.com/windows/wsl/networking#mirrored-mode-networking).
 
+## Mô phỏng PX4 SITL
+
+Bridge PX4 nằm ở [uav_bridge_px4_sitl/README.md](uav_bridge_px4_sitl/README.md).
+Bridge xuất hiện với server như UAV `uav01-sim`, bind UDP 14540 và chủ động gửi
+heartbeat tới PX4 SITL ở UDP 14580. Cần chạy server trước bridge; sau đó có thể
+chạy PX4 SIH/Gazebo, web client và chọn nguồn **Mô phỏng**. Mock server để test
+riêng bridge nằm cùng thư mục.
+
 ## Tệp liên quan
 
 - `main/uav_link.c`: Wi-Fi, xác thực, phiên TCP, ACK, heartbeat, telemetry UDP.
@@ -287,6 +305,14 @@ Cập nhật đồng bộ server, web client C và firmware từ nhánh tích h�
 
 CMD_CALIB dùng opcode 0x18, payload rỗng và chỉ nhánh thật. Firmware gọi nguyên hàm `state_estimator_calibrate_gyro()` bằng worker riêng; heartbeat và telemetry vẫn chạy. ACK OK chỉ gửi khi hàm trả ESP_OK; ERR_INTERNAL báo hàm calib thất bại/timeout, ERR_BUSY khi đang ARM hoặc đang có calib khác. Không coi ACK OK là kết quả kiểm định độ chính xác cảm biến: vẫn phải giữ drone yên và kiểm tra số đo sau calib.
 
-Web có hai đích: **Mô phỏng** và **ESP32 thật**, mặc định Mô phỏng; không có chế độ gửi đồng thời. Chọn Mô phỏng sẽ chuyển sang nguồn mô phỏng và khôi phục toàn bộ RTL, AUTO/HOLD/MANUAL, GOTO bằng radar, nút di chuyển/độ cao, phím tắt và waypoint. Chọn ESP32 thật sẽ chuyển nguồn thật và ẩn các điều khiển nâng cao, giữ ARM/DISARM, TAKEOFF và calib (LAND chưa được mở cho phần cứng trên web). Nhãn **Đích** cho biết nơi nhận lệnh. Đổi riêng nguồn hiển thị không tự đổi đích.
+Web có hai đích: **Mô phỏng** và **ESP32 thật**, mặc định Mô phỏng; không có chế độ gửi đồng thời. Chọn Mô phỏng sẽ chuyển sang nguồn mô phỏng và khôi phục toàn bộ RTL, AUTO/HOLD/MANUAL, GOTO bằng radar, nút di chuyển/độ cao, phím tắt và waypoint. Chọn ESP32 thật sẽ chuyển nguồn thật và ẩn các điều khiển nâng cao, giữ ARM/DISARM, TAKEOFF, LAND và calib. Nhãn **Đích** cho biết nơi nhận lệnh. Đổi riêng nguồn hiển thị không tự đổi đích.
 
 LED xanh GPIO2 nháy 2 lần khi ESP32 xác thực server thành công (nếu đang DISARM thì reset trạng thái ước lượng, không reboot MCU) và nháy 3 lần khi nhận lệnh CMD_CALIB hợp lệ.
+
+## Một client điều khiển cho mỗi drone
+
+Server cấp quyền cho phiên USER TCP đầu tiên xếp gửi thành công một lệnh điều khiển hợp lệ tới drone. Nhánh thật và mô phỏng có người giữ quyền riêng. Các phiên khác vẫn nhận telemetry, trạng thái và lịch sử; lệnh điều khiển bị trả ACK ERR_UNAUTHORIZED (3) và không chuyển tới drone.
+
+Quyền giữ tới khi phiên USER TCP ngắt/timeout, hoặc UAV của nhánh đó ngắt kết nối. Kết nối lại cùng tài khoản không tự chiếm quyền của phiên khác. Sau khi người điều khiển mất kết nối, người khác có thể nhận quyền bằng lệnh tiếp theo; nếu không có người tiếp nhận trong user_loss_ms thì server gửi LAND failsafe cho nhánh đó, kể cả vẫn còn người xem telemetry. Lệnh failsafe nội bộ không bị khóa bởi quyền USER.
+
+Web backend C hiện chia sẻ một phiên TCP giữa các tab của cùng backend: các tab đó được server coi là một client. Muốn thử hai client độc lập, chạy hai web backend ở hai máy hoặc hai cổng khác nhau rồi kết nối riêng. Đóng tab trình duyệt không nhất thiết đóng phiên TCP của backend; dùng Ngắt hoặc dừng backend để nhả quyền. LAND đã được mở lại cho ESP32 thật trên web; lần thay đổi quyền này không sửa firmware phần cứng.

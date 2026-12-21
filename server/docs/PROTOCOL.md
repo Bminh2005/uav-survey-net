@@ -172,3 +172,9 @@ SHA-256 và random dùng thư viện OpenSSL (`libssl-dev`, link `-lcrypto`).
 - Phía ESP32 khi mất TCP/Wi-Fi hoặc PING thưa quá `LINK_WEAK_MS` (4,5 s) cũng tự
   hạ cánh tại chỗ rồi disarm thay vì cắt động cơ ngay. Hai tham số server nằm trong
   `config/server.conf` và được reload khi SIGHUP.
+
+## Quyền điều khiển theo phiên USER
+
+Mỗi drone lưu controller là chỉ số phiên USER trong server, độc lập với pending.owner (người nhận ACK của từng lệnh). Phiên đầu tiên xếp gửi thành công một lệnh hợp lệ nhận quyền; lệnh sai payload, UAV offline hoặc xếp gửi thất bại không nhận quyền. Các USER khác gửi lệnh tới cùng drone nhận ACK ERR_UNAUTHORIZED (3); SUBSCRIBE, GET_STATUS và GET_HISTORY không bị khóa và không chiếm quyền.
+
+Quyền được nhả khi USER giữ quyền bị disconnect/timeout hoặc UAV của nhánh đó disconnect. Người giữ quyền được phân biệt theo phiên TCP, không theo tên tài khoản. ACK còn chờ của USER đã thoát được bỏ người nhận, không trả nhầm cho phiên thay thế dùng lại ô client. Failsafe owner=-1 được phép gửi LAND mà không chiếm quyền. Nếu người điều khiển mất kết nối và không có người tiếp nhận trong user_loss_ms, server gửi LAND cho drone đó dù vẫn còn USER chỉ xem.
