@@ -72,15 +72,22 @@ void mahony_ahrs_update_6dof(float gx, float gy, float gz,
         ey = (az * vx - ax * vz);
         ez = (ax * vy - ay * vx);
 
-        // Khâu tích phân (Integral Feedback)
-        if (MAHONY_KI > 0.0f)
+        // Khâu tích phân (Integral Feedback) — CHỈ cộng MỘT lần, có trọng số accel_trust.
+        // Trước đây integralFB bị cộng 2 lần (1 lần full KI, 1 lần KI*weight) -> windup,
+        // và phần full KI không chịu ảnh hưởng của accel_trust.
+        float ki_effective = MAHONY_KI * s_accel_weight;
+        if (ki_effective > 0.0f)
         {
-            integralFBx += MAHONY_KI * ex * dt;
-            integralFBy += MAHONY_KI * ey * dt;
-            integralFBz += MAHONY_KI * ez * dt;
-            gx += integralFBx;
-            gy += integralFBy;
-            gz += integralFBz;
+            integralFBx += ki_effective * ex * dt;
+            integralFBy += ki_effective * ey * dt;
+            integralFBz += ki_effective * ez * dt;
+            // Chặn windup
+            if (integralFBx > 0.5f) integralFBx = 0.5f;
+            if (integralFBx < -0.5f) integralFBx = -0.5f;
+            if (integralFBy > 0.5f) integralFBy = 0.5f;
+            if (integralFBy < -0.5f) integralFBy = -0.5f;
+            if (integralFBz > 0.5f) integralFBz = 0.5f;
+            if (integralFBz < -0.5f) integralFBz = -0.5f;
         }
         else
         {
@@ -88,18 +95,15 @@ void mahony_ahrs_update_6dof(float gx, float gy, float gz,
             integralFBy = 0.0f;
             integralFBz = 0.0f;
         }
+        gx += integralFBx;
+        gy += integralFBy;
+        gz += integralFBz;
 
         // Khâu tỷ lệ (Proportional Feedback)
         float kp_effective = MAHONY_KP * s_accel_weight;
         gx += kp_effective * ex;
         gy += kp_effective * ey;
         gz += kp_effective * ez;
-
-        // Và integral:
-        float ki_effective = MAHONY_KI * s_accel_weight;
-        integralFBx += ki_effective * ex * dt;
-        integralFBy += ki_effective * ey * dt;
-        integralFBz += ki_effective * ez * dt;
     }
 
     // 2. Tích phân Quaternion theo tốc độ quay đã được bù lỗi
