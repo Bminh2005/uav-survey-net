@@ -39,10 +39,10 @@ typedef struct {
     uint64_t expires;
 } pending_t;
 typedef struct {
-    int client, have_seq, have_sample;
+    int client, controller, have_seq, have_sample;
     uint32_t last_udp;
     uint8_t last_flags;
-    uint64_t last_telem;
+    uint64_t last_telem, control_lost_at;
     sample_t ring[RING_CAP];
     size_t ring_head, ring_count;
     storage_t storage;
@@ -162,11 +162,23 @@ static void disconnect_client(server_t *s, int idx) {
     if (c->role == 1) {
         drone_t *d = &s->drones[c->branch];
         d->client = -1;
+        d->controller = -1;
+        d->control_lost_at = 0;
         d->have_seq = d->have_sample = 0;
         event_users(s, c->branch, 1, "UAV_OFFLINE");
         for (int i = 0; i < PENDING_MAX; i++)
             if (s->pending[i].used && s->pending[i].branch == c->branch)
                 ack_user(s, &s->pending[i], NULL, ERR_UAV_OFFLINE);
+    }
+    if (c->role == 2) {
+        for (int branch = 0; branch < 2; branch++) {
+            drone_t *d = &s->drones[branch];
+            if (d->controller == idx) {
+                d->controller = -1;
+                d->control_lost_at = time_ms(CLOCK_MONOTONIC);
+                fprintf(stderr, "[control] %s released by disconnected USER %s\n", branch ? "sim" : "real", c->id);
+            }
+        }
     }
     for (int i = 0; i < PENDING_MAX; i++)
         if (s->pending[i].used && s->pending[i].owner == idx)
@@ -211,6 +223,8 @@ static int forward_command(server_t *s, int branch, int owner, uint8_t type, uin
     if (type == CMD_CALIB && branch != 0) return ERR_UNKNOWN_TYPE;
     if (d->client < 0 || s->clients[d->client].dead)
         return ERR_UAV_OFFLINE;
+    if (owner >= 0 && d->controller >= 0 && d->controller != owner)
+        return ERR_UNAUTHORIZED;
     if (owner >= 0 && d->have_sample && (d->last_flags & 4) && type != CMD_RTL) {
         sample_t *last = &d->ring[(d->ring_head + d->ring_count - 1) % RING_CAP];
         int landed = last->data[32] == 6 && get_u32(last->data + 16) == 0;
@@ -234,6 +248,13 @@ static int forward_command(server_t *s, int branch, int owner, uint8_t type, uin
     if (enqueue(s, &s->clients[d->client], type, wire, p, n)) {
         r->used = 0;
         return ERR_UAV_OFFLINE;
+    }
+    if (owner >= 0 && d->controller < 0) {
+        d->controller = owner;
+        d->control_lost_at = 0;
+        s->clients[d->client].user_failsafe_sent = 0;
+        fprintf(stderr, "[control] %s acquired by USER %s fd=%d\n", branch ? "sim" : "real",
+                s->clients[owner].id, s->clients[owner].fd);
     }
     return OK;
 }
@@ -654,6 +675,20 @@ static uint64_t timers(server_t *s) {
         }
     for (int branch = 0; branch < 2; branch++) {
         drone_t *d = &s->drones[branch];
+        /* A connected spectator must not mask the loss of the controller. */
+        if (d->controller < 0 && d->control_lost_at && d->client >= 0) {
+            uint64_t deadline = d->control_lost_at + (uint64_t)s->cfg.user_loss_ms;
+            if (now >= deadline) {
+                client_t *c = &s->clients[d->client];
+                if (c->user_failsafe_sent || c->pong_failsafe_sent)
+                    d->control_lost_at = 0;
+                else if (failsafe_send_land(s, c) == OK) {
+                    c->user_failsafe_sent = 1;
+                    d->control_lost_at = 0;
+                    fprintf(stderr, "[failsafe] controller lost -> LAND %s\n", c->id);
+                }
+            } else if (deadline < next) next = deadline;
+        }
         if (d->client >= 0 && d->have_sample && now - d->last_telem >= (uint64_t)s->cfg.timeout_ms) {
             d->have_sample = 0;
             event_users(s, branch, 5, "TELEMETRY_STALE");
@@ -686,6 +721,7 @@ int server_run(const char *path) {
         return 1;
     s->ep = s->listen_fd = s->udp_fd = -1;
     s->drones[0].client = s->drones[1].client = -1;
+    s->drones[0].controller = s->drones[1].controller = -1;
     int result = 1, storage_started = 0;
     for (int i = 0; i < CLIENT_MAX; i++)
         s->clients[i].fd = -1;
