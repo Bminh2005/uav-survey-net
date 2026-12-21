@@ -164,8 +164,16 @@ static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t t
            generation == __atomic_load_n(&ip_generation, __ATOMIC_RELAXED) &&
            now_ms() - last_ping < LINK_TIMEOUT_MS) {
         uav_link_alive(true);
+        uint64_t now = now_ms();
+        uint32_t wait_ms = 20;
+        if (now < next_sample) {
+            uint64_t remaining = next_sample - now;
+            if (remaining < wait_ms) wait_ms = (uint32_t)remaining;
+        } else {
+            wait_ms = 0; /* telemetry sample is due */
+        }
         fd_set reads; FD_ZERO(&reads); FD_SET(tcp, &reads);
-        struct timeval wait = {.tv_usec = 20000};
+        struct timeval wait = {.tv_usec = wait_ms * 1000};
         int ready = select(tcp + 1, &reads, NULL, NULL, &wait);
         if (ready < 0) { if (errno == EINTR) continue; return session_error("TCP select"); }
         if (ready) {
@@ -202,7 +210,8 @@ static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t t
             }
         }
         if (used && now_ms() - partial_since > 4500) return session_error("partial TCP frame timeout");
-        if (now_ms() >= next_sample) {
+        uint64_t tx_now = now_ms();
+        if (tx_now >= next_sample) {
             header(packet, 0x20, ++telem_seq, 68);
             memcpy(packet + 12, token, 16);
             uav_telemetry(packet + 28);
@@ -215,7 +224,8 @@ static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t t
                     last_udp_warning = now_ms();
                 }
             }
-            next_sample = now_ms() + 50;
+            next_sample += 50;
+            if (next_sample <= tx_now) next_sample = tx_now + 50;
         }
     }
     if (!(xEventGroupGetBits(wifi_events) & 1))

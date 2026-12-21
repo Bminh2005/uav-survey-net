@@ -37,6 +37,7 @@ static void status_led_init(void)
     gpio_set_level(STATUS_LED_GPIO, 0);
 }
 
+#ifndef CONFIG_UAV_SERVER_CONTROL
 // Nháy LED 2 phát rồi reset ESP32 (được gọi từ task UDP)
 static void system_reset_with_led(void)
 {
@@ -54,6 +55,7 @@ static void system_reset_with_led(void)
     ESP_LOGW(TAG, "Rebooting ESP32 now...");
     esp_restart();
 }
+#endif /* CONFIG_UAV_SERVER_CONTROL */
 
 // === BIẾN TRẠNG THÁI TOÀN CỤC ===
 static uav_state_t s_uav_state = {0};
@@ -65,6 +67,7 @@ static drone_setpoint_t s_drone_setpoint = {
     .armed = false,
     .last_packet_ms = 0};
 
+#ifndef CONFIG_UAV_SERVER_CONTROL
 // === BIẾN ĐỊA CHỈ MÁY TÍNH NHẬN TELEMETRY UDP ===
 static struct sockaddr_in s_client_telemetry_addr = {
     .sin_family = AF_INET,
@@ -155,7 +158,9 @@ static void wifi_init_ap(void)
 
     ESP_LOGI(TAG, "Wi-Fi AP started: SSID=ESP32-DRONE, PASS=12345678, IP=192.168.4.1");
 }
+#endif /* CONFIG_UAV_SERVER_CONTROL */
 
+#ifndef CONFIG_UAV_SERVER_CONTROL
 // === CORE 0: UDP COMMAND RECEIVER & FAILSAFE WATCHDOG (50Hz) ===
 static void udp_rx_task(void *pvParameters)
 {
@@ -490,6 +495,7 @@ static void udp_tx_telemetry_task(void *pvParameters)
         }
     }
 }
+#endif /* CONFIG_UAV_SERVER_CONTROL */
 
 // === CORE 1: HARD REAL-TIME STABILIZER LOOP (500Hz) ===
 static void stabilizer_task(void *pvParameters)
@@ -528,6 +534,7 @@ static void stabilizer_task(void *pvParameters)
     }
 }
 
+#ifndef CONFIG_UAV_SERVER_CONTROL
 // === CORE 0: UDP PID PARAM TUNING (port 8887) ===
 // Packet: <uint8 param_id, float value> (5 bytes)
 static void udp_param_task(void *pvParameters)
@@ -566,6 +573,7 @@ static void udp_param_task(void *pvParameters)
         }
     }
 }
+#endif /* CONFIG_UAV_SERVER_CONTROL */
 
 void app_main(void)
 {
@@ -600,10 +608,10 @@ void app_main(void)
     hardware_network_start(&s_drone_setpoint);
 #else
     xTaskCreatePinnedToCore(udp_rx_task, "udp_rx_task", 4096, NULL, 3, NULL, 0);
-#endif
     xTaskCreatePinnedToCore(udp_param_task, "udp_param_task", 4096, NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(udp_tx_telemetry_task, "udp_tx_task", 4096, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(udp_state_streamer_task, "udp_state_task", 4096, NULL, 4, NULL, 0);
+#endif
 
     // 5. Task duy nhất trên CORE 1 (APP_CPU) - Ưu tiên tuyệt đối cho điều khiển real-time
     xTaskCreatePinnedToCore(stabilizer_task, "stabilizer_task", 4096, NULL, 7, NULL, 1);
