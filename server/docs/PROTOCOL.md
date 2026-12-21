@@ -161,3 +161,14 @@ SHA-256 và random dùng thư viện OpenSSL (`libssl-dev`, link `-lcrypto`).
 - Đường HTTP client C: POST /api/cmd/calib với JSON {"targets":1}; SIM hoặc targets khác 1 bị HTTP 400. Phiên bản network-only chưa hiện thực calib từ xa, trả lỗi không hỗ trợ.
 
 Đích điều khiển hiện nhận targets=1 (ESP32 thật) hoặc targets=2 (mô phỏng); targets=3 bị từ chối ở HTTP, client C và server. Đăng ký nhận telemetry cả hai nguồn vẫn được giữ.
+
+## Failsafe mất USER / mất PONG
+
+- Không còn USER role=2 nào đang xác thực trong `user_loss_ms` (mặc định 5000 ms):
+  server tự gửi `CMD_LAND` (0x11) qua TCP tới các UAV đang kết nối.
+- UAV không trả PONG trong `pong_loss_ms` (mặc định 4500 ms; với `ping_ms=2000`
+  tương đương khoảng 2 PING/PONG liên tiếp bị lỡ): server tự gửi `CMD_LAND` qua TCP
+  tới UAV đó. Lệnh failsafe dùng đường TCP sẵn có, không gửi ACK cho USER.
+- Phía ESP32 khi mất TCP/Wi-Fi hoặc PING thưa quá `LINK_WEAK_MS` (4,5 s) cũng tự
+  hạ cánh tại chỗ rồi disarm thay vì cắt động cơ ngay. Hai tham số server nằm trong
+  `config/server.conf` và được reload khi SIGHUP.

@@ -21,6 +21,27 @@ static int calibration_state;
 static uint16_t calibration_status;
 static uint32_t now_ms(void) { return esp_timer_get_time() / 1000ULL; }
 
+static void begin_landing_locked(float height) {
+    if (!target || !target->armed || landing)
+        return;
+    land_started = now_ms();
+    land_height = fmaxf(height, 0.05f);
+    target->z_target = land_height;
+    target->vx_target = target->vy_target = target->yaw_rate_target = 0;
+    if (measured.is_initialized) {
+        target->x_target = measured.x;
+        target->y_target = measured.y;
+        target->pos_target_valid = true;
+    }
+    landing = true;
+    landed = false;
+}
+
+static void failsafe_land_locked(void) {
+    if (target && target->armed && !landing)
+        begin_landing_locked(measured.is_initialized ? measured.z : target->z_target);
+}
+
 static void calibration_worker(void *arg) {
     (void)arg;
     esp_err_t result = state_estimator_calibrate_gyro();
@@ -51,6 +72,13 @@ void uav_link_alive(bool alive) {
     portENTER_CRITICAL(&guard);
     linked = alive;
     if (alive) target->last_packet_ms = now_ms();
+    else failsafe_land_locked();
+    portEXIT_CRITICAL(&guard);
+}
+
+void uav_link_weak_heartbeat(void) {
+    portENTER_CRITICAL(&guard);
+    failsafe_land_locked();
     portEXIT_CRITICAL(&guard);
 }
 
@@ -123,11 +151,7 @@ uint16_t uav_command(uint8_t type, const uint8_t *p, uint32_t n) {
         }
     } else if (type == 0x11) {
         if (target->armed) {
-            if (!landing) {
-                land_started = now_ms();
-                land_height = target->z_target;
-                landing = true;
-            }
+            if (!landing) begin_landing_locked(target->z_target);
             target->vx_target = target->vy_target = target->yaw_rate_target = 0;
         }
     } else if (type == 0x16) {
@@ -148,12 +172,11 @@ uint16_t uav_command(uint8_t type, const uint8_t *p, uint32_t n) {
 drone_setpoint_t hardware_network_snapshot(const uav_state_t *state) {
     portENTER_CRITICAL(&guard);
     measured = *state;
-    /* Same timeout and DISARM policy as the hardware UDP receiver. */
+    /* Link loss while armed: land in place instead of cutting motors immediately. */
     if ((uint32_t)(now_ms() - target->last_packet_ms) > FAILSAFE_TIMEOUT_MS) {
-        target->armed = false;
-        target->z_target = 0;
         target->motor_test_active = false;
-        landing = false;
+        if (target->armed) failsafe_land_locked();
+        else target->z_target = 0;
     }
     if (landing) {
         /* Match drone_control.py: 30 x 100ms ramp to 5cm, wait 500ms, disarm. */

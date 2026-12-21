@@ -220,7 +220,7 @@ Hỗ trợ ARM/DISARM, TAKEOFF, LAND, HOLD. GPS GOTO, RTL, waypoint và mode kh�
 
 LAND ánh xạ trình tự của client phần cứng: 30 bước trong 3 giây giảm setpoint đến 5 cm, chờ 0,5 giây rồi disarm. Trạng thái landed ở đây là hoàn tất trình tự, không phải tín hiệu tiếp đất độc lập.
 
-Mất cập nhật liên kết quá 500 ms thì disarm/đặt z_target về 0 theo chính sách phần cứng. Phát hiện phiên server im lặng còn phụ thuộc timeout heartbeat 6 giây; không coi đây là cam kết phát hiện đứt mạng đầu-cuối trong 500 ms.
+**Failsafe hạ cánh tại chỗ:** khi đang armed, nếu mất TCP (server đóng/ngắt kết nối, Wi-Fi mất), PING từ server thưa quá `LINK_WEAK_MS` (4,5 s; tương đương ~2 PING liên tiếp bị lỡ với mặc định server 2 s) hoặc quá 500 ms không có cập nhật liên kết, firmware bắt đầu trình tự LAND tại độ cao ước lượng hiện tại (giảm setpoint 3 s đến 5 cm, chờ 0,5 s rồi disarm), không cắt động cơ ngay. Khi đang disarmed thì failsafe không tác động. Server cũng tự gửi `CMD_LAND` qua TCP khi không còn user (`user_loss_ms`, mặc định 5 s) hoặc UAV không trả PONG quá `pong_loss_ms` (mặc định 4,5 s). Nếu đổi `ping_ms` phía server khác 2000 ms cần chỉnh `LINK_WEAK_MS`/`pong_loss_ms` tương ứng.
 
 | Dấu hiệu | Kiểm tra |
 | --- | --- |

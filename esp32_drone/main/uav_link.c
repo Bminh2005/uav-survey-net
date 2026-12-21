@@ -22,6 +22,7 @@
 
 #define MAX_PAYLOAD 1002 /* largest supported mission: 2 + 50*20 */
 #define LINK_TIMEOUT_MS 6000
+#define LINK_WEAK_MS 4500 /* >2 missed 2 s PINGs: local failsafe landing */
 static const char *TAG = "UAV_LINK";
 static EventGroupHandle_t wifi_events;
 static uint32_t ip_generation;
@@ -158,6 +159,7 @@ __attribute__((weak)) bool uav_calibration_result(uint16_t *status) {
 }
 __attribute__((weak)) void uav_link_connected(void) {}
 __attribute__((weak)) void uav_status_led_blink(unsigned count) { (void)count; }
+__attribute__((weak)) void uav_link_weak_heartbeat(void) {}
 static int send_ack(int tcp, uint8_t type, uint32_t seq, uint16_t status) {
     uint8_t ack[7];
     put16(ack, status); ack[2] = type; put32(ack + 3, seq);
@@ -173,6 +175,7 @@ static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t t
     unsigned udp_dropped = 0;
     bool calibration_pending = false;
     uint32_t calibration_seq = 0;
+    bool weak_notified = false;
     address.sin_port = htons(CONFIG_UAV_SERVER_UDP_PORT);
     while ((xEventGroupGetBits(wifi_events) & 1) &&
            generation == __atomic_load_n(&ip_generation, __ATOMIC_RELAXED) &&
@@ -225,6 +228,13 @@ static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t t
             }
         }
         if (used && now_ms() - partial_since > 4500) return session_error("partial TCP frame timeout");
+        uint64_t hb_now = now_ms();
+        if (!weak_notified && hb_now - last_ping >= LINK_WEAK_MS) {
+            weak_notified = true;
+            uav_link_weak_heartbeat();
+        } else if (weak_notified && hb_now - last_ping < LINK_WEAK_MS) {
+            weak_notified = false;
+        }
         uint16_t calibration_status;
         /* Consume stale results too, if a previous TCP session ended mid-calib. */
         if (uav_calibration_result(&calibration_status) && calibration_pending) {

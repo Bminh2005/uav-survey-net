@@ -14,4 +14,5 @@ bool uav_calibration_result(uint16_t *status);
 /* Optional application callbacks; weak no-op defaults live in uav_link.c. */
 void uav_link_connected(void);
 void uav_status_led_blink(unsigned count);
+void uav_link_weak_heartbeat(void);
 #endif

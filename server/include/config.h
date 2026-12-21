@@ -10,6 +10,7 @@ typedef struct {
 } account_t;
 typedef struct {
     int tcp_port, udp_port, ping_ms, timeout_ms, auth_ms, command_ms;
+    int user_loss_ms, pong_loss_ms;
     char accounts[512], log[512];
     char real_uav[32], sim_uav[32];
 } config_t;

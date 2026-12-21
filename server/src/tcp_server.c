@@ -23,6 +23,7 @@
 
 typedef struct {
     int fd, dead, role, failures, subscribed, rate, branch, subscription;
+    int user_failsafe_sent, pong_failsafe_sent;
     uint8_t nonce[16], token[16], *in, *out;
     size_t inlen, outlen;
     uint64_t accepted, last_pong, next_ping;
@@ -51,6 +52,7 @@ typedef struct {
     int ep, listen_fd, udp_fd;
     uint32_t next_seq;
     unsigned long lost, bad_udp;
+    uint64_t last_user_seen;
     drone_t drones[2];
     config_t cfg;
     account_t accounts[ACCOUNT_MAX];
@@ -209,7 +211,7 @@ static int forward_command(server_t *s, int branch, int owner, uint8_t type, uin
     if (type == CMD_CALIB && branch != 0) return ERR_UNKNOWN_TYPE;
     if (d->client < 0 || s->clients[d->client].dead)
         return ERR_UAV_OFFLINE;
-    if (d->have_sample && (d->last_flags & 4) && type != CMD_RTL) {
+    if (owner >= 0 && d->have_sample && (d->last_flags & 4) && type != CMD_RTL) {
         sample_t *last = &d->ring[(d->ring_head + d->ring_count - 1) % RING_CAP];
         int landed = last->data[32] == 6 && get_u32(last->data + 16) == 0;
         if (!(landed && type == CMD_ARM))
@@ -234,6 +236,12 @@ static int forward_command(server_t *s, int branch, int owner, uint8_t type, uin
         return ERR_UAV_OFFLINE;
     }
     return OK;
+}
+/* Server-initiated failsafe: owner=-1, no USER receives the ACK. */
+static int failsafe_send_land(server_t *s, client_t *c) {
+    if (!c || c->fd < 0 || c->dead || c->role != 1)
+        return -1;
+    return forward_command(s, c->branch, -1, CMD_LAND, 0, NULL, 0);
 }
 /** @brief Verify a per-connection challenge and assign a random session token. */
 static void authenticate(server_t *s, client_t *c, uint32_t seq, const uint8_t *p, uint32_t n) {
@@ -304,6 +312,7 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         else if (seq && seq == c->ping_seq && seq != c->acked_ping) {
             c->acked_ping = seq;
             c->last_pong = time_ms(CLOCK_MONOTONIC);
+            c->pong_failsafe_sent = 0;
         }
         return;
     }
@@ -581,6 +590,7 @@ static void receive_udp(server_t *s) {
 /** @brief Apply monotonic deadlines and return milliseconds to the next timer. */
 static uint64_t timers(server_t *s) {
     uint64_t now = time_ms(CLOCK_MONOTONIC), next = now + 1000;
+    int active_users = 0;
     for (int i = 0; i < CLIENT_MAX; i++) {
         client_t *c = &s->clients[i];
         if (c->fd < 0 || c->dead)
@@ -593,6 +603,7 @@ static uint64_t timers(server_t *s) {
             continue;
         }
         if (expiry < next) next = expiry;
+        if (c->role == 2) active_users++;
         if (!c->role) continue;
         if (now >= c->next_ping) {
             c->ping_seq = ++s->next_seq;
@@ -600,6 +611,39 @@ static uint64_t timers(server_t *s) {
             c->next_ping = now + (uint64_t)s->cfg.ping_ms;
         }
         if (c->next_ping < next) next = c->next_ping;
+        if (c->role == 1) {
+            uint64_t deadline = c->last_pong + (uint64_t)s->cfg.pong_loss_ms;
+            if (now >= deadline) {
+                if (!c->pong_failsafe_sent && !c->user_failsafe_sent &&
+                    failsafe_send_land(s, c) == OK) {
+                    c->pong_failsafe_sent = 1;
+                    fprintf(stderr, "[failsafe] no PONG for %llu ms -> LAND %s\n",
+                            (unsigned long long)(now - c->last_pong), c->id);
+                }
+            } else if (deadline < next) next = deadline;
+        }
+    }
+    if (active_users > 0) {
+        s->last_user_seen = now;
+        for (int i = 0; i < CLIENT_MAX; i++) {
+            client_t *c = &s->clients[i];
+            if (c->fd >= 0 && !c->dead && c->role == 1)
+                c->user_failsafe_sent = 0;
+        }
+    } else {
+        uint64_t deadline = s->last_user_seen + (uint64_t)s->cfg.user_loss_ms;
+        if (now >= deadline) {
+            for (int i = 0; i < CLIENT_MAX; i++) {
+                client_t *c = &s->clients[i];
+                if (c->fd >= 0 && !c->dead && c->role == 1 &&
+                    !c->user_failsafe_sent && !c->pong_failsafe_sent &&
+                    failsafe_send_land(s, c) == OK) {
+                    c->user_failsafe_sent = 1;
+                    fprintf(stderr, "[failsafe] no USER for %llu ms -> LAND %s\n",
+                            (unsigned long long)(now - s->last_user_seen), c->id);
+                }
+            }
+        } else if (deadline < next) next = deadline;
     }
     for (int i = 0; i < PENDING_MAX; i++)
         if (s->pending[i].used) {
@@ -674,6 +718,7 @@ int server_run(const char *path) {
         goto cleanup;
     fprintf(stderr, "[server] TCP=%d UDP=%d epoll + storage thread\n", s->cfg.tcp_port,
             s->cfg.udp_port);
+    s->last_user_seen = time_ms(CLOCK_MONOTONIC);
     result = 0;
     while (!server_stop_requested) {
         if (server_reload_requested) {
@@ -691,6 +736,8 @@ int server_run(const char *path) {
                 s->cfg.timeout_ms = cfg.timeout_ms;
                 s->cfg.auth_ms = cfg.auth_ms;
                 s->cfg.command_ms = cfg.command_ms;
+                s->cfg.user_loss_ms = cfg.user_loss_ms;
+                s->cfg.pong_loss_ms = cfg.pong_loss_ms;
             }
         }
         uint64_t delay = timers(s);

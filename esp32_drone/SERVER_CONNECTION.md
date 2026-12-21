@@ -29,7 +29,7 @@ Lệnh hỗ trợ: ARM toggle (chỉ ARM tại mặt đất; nếu đã armed th
 
 Đèn LED xanh GPIO2 chỉ báo trạng thái: nháy 2 lần khi xác thực với server thành công (kèm reset trạng thái ước lượng, chỉ khi đang DISARM, không reboot MCU); nháy 3 lần khi nhận lệnh CMD_CALIB hợp lệ.
 
-Giữ chính sách mất liên kết của phần cứng: không cập nhật trạng thái liên kết quá `FAILSAFE_TIMEOUT_MS` (500 ms) thì disarm và đặt độ cao mục tiêu về 0. Task mạng làm mới thời điểm này trong phiên server; phát hiện phiên im lặng theo heartbeat dùng timeout 6 giây trong `uav_link.c`, nên 500 ms không phải cam kết phát hiện đứt mạng đầu-cuối trong 500 ms.
+Failsafe mất liên kết khi đang armed: mất TCP/Wi-Fi, PING thưa quá `LINK_WEAK_MS` (4,5 s), hoặc quá `FAILSAFE_TIMEOUT_MS` (500 ms) không có cập nhật liên kết sẽ bắt đầu LAND tại độ cao ước lượng hiện tại (giảm setpoint 3 s đến 5 cm, chờ 0,5 s rồi disarm), không disarm cắt động cơ ngay. Server cũng tự gửi `CMD_LAND` qua TCP khi không còn USER (`user_loss_ms`) hoặc không nhận PONG quá `pong_loss_ms` (mặc định 4,5 s; ping mặc định 2 s nên tương đương ~2 PING/PONG liên tiếp bị lỡ). Khi đang disarmed failsafe không tác động.
 
 Không ánh xạ GPS GOTO/RTL/waypoint sang tọa độ local optical-flow: các lệnh này trả lỗi không hỗ trợ. Có lệnh CMD_CALIB (0x18) cho calib gyro khi DISARM; reset/PID tuning chưa được thêm vào giao thức server. Các task telemetry/debug/tuning UDP gốc chỉ được build khi tắt `CONFIG_UAV_SERVER_CONTROL`; ở chế độ server chúng bị loại để tránh chiếm Wi-Fi/CPU và làm mất telemetry UDP.
 

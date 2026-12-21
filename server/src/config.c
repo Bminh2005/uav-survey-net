@@ -46,7 +46,9 @@ int config_load(const char *path, config_t *c) {
                     .ping_ms = 2000,
                     .timeout_ms = 6000,
                     .auth_ms = 5000,
-                    .command_ms = 5000};
+                    .command_ms = 5000,
+                    .user_loss_ms = 5000,
+                    .pong_loss_ms = 4500};
     strcpy(c->accounts, "config/accounts.txt");
     strcpy(c->log, "telemetry_log.csv");
     strcpy(c->real_uav, "uav01");
@@ -54,8 +56,10 @@ int config_load(const char *path, config_t *c) {
     FILE *f = fopen(path, "r");
     if (!f)
         return -1;
-    const char *names[] = {"tcp_port", "udp_port", "ping_ms", "timeout_ms", "auth_ms", "command_ms"};
-    int *fields[] = {&c->tcp_port, &c->udp_port, &c->ping_ms, &c->timeout_ms, &c->auth_ms, &c->command_ms};
+    const char *names[] = {"tcp_port", "udp_port", "ping_ms", "timeout_ms", "auth_ms", "command_ms",
+                           "user_loss_ms", "pong_loss_ms"};
+    int *fields[] = {&c->tcp_port, &c->udp_port, &c->ping_ms, &c->timeout_ms, &c->auth_ms,
+                     &c->command_ms, &c->user_loss_ms, &c->pong_loss_ms};
     int result = -1;
     char line[1024], key[64], value[512], extra;
     while (fgets(line, sizeof(line), f)) {
