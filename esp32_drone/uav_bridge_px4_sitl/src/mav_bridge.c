@@ -8,12 +8,15 @@
 #include <time.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <common/mavlink.h>
 #include <stdlib.h>     /* atoi */
 #include <netinet/in.h> /* struct sockaddr_in */
 
-#define UAV_SYSID 1
-#define UAV_COMPID 200
+#define PX4_SYSID 1
+#define PX4_COMPID 1
+#define BRIDGE_SYSID 255
+#define BRIDGE_COMPID 200
 #define DEG2CDEG(x) ((int16_t)((x) * 18000.0f / 3.14159265f))
 
 static int g_fd = -1;
@@ -25,6 +28,7 @@ static int32_t g_home_msl_mm;
 static int g_goto_result = -1;
 static uint32_t g_custom_mode;
 static uint8_t g_landed_state;
+static int g_px4_seen;
 
 /* PX4 custom_mode: main mode in bits 16..23, auto submode in bits 24..31.
  * Wire telemetry modes: DISARMED/AUTO/HOLD/RTL/LAND/MANUAL/LANDED = 0..6. */
@@ -52,20 +56,45 @@ static uint64_t wall_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
 }
 
-int mav_init(const char *host, const char *port)
+int mav_init(const char *host, const char *bind_port, const char *remote_port)
 {
-    (void)host;                                /* host không dùng — bind mọi interface */
-    g_fd = net_udp_bind((uint16_t)atoi(port)); /* bind 14540, không connect */
+    if (!host || !*host)
+        host = "127.0.0.1";
+    if (!remote_port || !*remote_port) {
+        static char derived[16];
+        snprintf(derived, sizeof(derived), "%d", atoi(bind_port) + 40);
+        remote_port = derived;
+    }
+
+    g_fd = net_udp_bind((uint16_t)atoi(bind_port));
     if (g_fd < 0)
         return -1;
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    int erc = getaddrinfo(host, remote_port, &hints, &res);
+    if (erc != 0) {
+        fprintf(stderr, "[mav] resolve %s:%s: %s\n", host, remote_port, gai_strerror(erc));
+        close(g_fd);
+        g_fd = -1;
+        return -1;
+    }
+    memcpy(&g_px4_addr, res->ai_addr, sizeof(g_px4_addr));
+    freeaddrinfo(res);
+    g_px4_addr_known = 1;
+
     memset(&g_state, 0, sizeof(g_state));
     g_home_msl_mm = 0;
     g_goto_result = -1;
     g_custom_mode = 0;
     g_landed_state = MAV_LANDED_STATE_UNDEFINED;
-    memset(&g_px4_addr, 0, sizeof(g_px4_addr));
-    g_px4_addr_known = 0;
-    fprintf(stderr, "[mav] bind UDP :%s, chờ PX4 gửi heartbeat tới...\n", port);
+    g_px4_seen = 0;
+    fprintf(stderr, "[mav] bind UDP :%s, chủ động gửi heartbeat tới PX4 %s:%s\n",
+            bind_port, host, remote_port);
     return 0;
 }
 
@@ -86,9 +115,9 @@ static void mav_send_message(const mavlink_message_t *m)
 void mav_send_heartbeat(void)
 {
     mavlink_message_t m;
-    mavlink_msg_heartbeat_pack(UAV_SYSID, UAV_COMPID, &m,
-                               MAV_TYPE_QUADROTOR, MAV_AUTOPILOT_PX4,
-                               MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0, MAV_STATE_ACTIVE);
+    mavlink_msg_heartbeat_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m,
+                               MAV_TYPE_GCS, MAV_AUTOPILOT_INVALID,
+                               0, 0, MAV_STATE_ACTIVE);
     mav_send_message(&m);
 }
 
@@ -105,14 +134,15 @@ void mav_poll(void)
                          (struct sockaddr *)&src, &srclen)) > 0)
     {
 
-        /* Lần đầu nhận được gói → lưu địa chỉ PX4 và chào lại */
-        if (!g_px4_addr_known)
+        /* Lần đầu nhận được gói → ghi log nguồn PX4 thực tế. */
+        if (!g_px4_seen)
         {
             g_px4_addr = src;
             g_px4_addr_known = 1;
+            g_px4_seen = 1;
             char ipbuf[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
-            fprintf(stderr, "[mav] PX4 địa chỉ %s:%u — gửi heartbeat chào\n",
+            fprintf(stderr, "[mav] nhận MAVLink từ PX4 %s:%u — gửi heartbeat chào\n",
                     ipbuf, ntohs(src.sin_port));
             mav_send_heartbeat();
         }
@@ -127,7 +157,7 @@ void mav_poll(void)
             {
                 mavlink_heartbeat_t heartbeat;
                 mavlink_msg_heartbeat_decode(&msg, &heartbeat);
-                if (msg.sysid != UAV_SYSID || heartbeat.autopilot != MAV_AUTOPILOT_PX4)
+                if (msg.sysid != PX4_SYSID || heartbeat.autopilot != MAV_AUTOPILOT_PX4)
                     break;
                 g_custom_mode = heartbeat.custom_mode;
                 g_state.flags = (g_state.flags & (uint8_t)~1u) |
@@ -139,7 +169,7 @@ void mav_poll(void)
             {
                 mavlink_extended_sys_state_t extended;
                 mavlink_msg_extended_sys_state_decode(&msg, &extended);
-                if (msg.sysid != UAV_SYSID)
+                if (msg.sysid != PX4_SYSID)
                     break;
                 g_landed_state = extended.landed_state;
                 update_flight_mode();
@@ -197,9 +227,9 @@ void mav_poll(void)
             {
                 mavlink_command_ack_t ack;
                 mavlink_msg_command_ack_decode(&msg, &ack);
-                if (msg.sysid == UAV_SYSID && msg.compid == 1 &&
+                if (msg.sysid == PX4_SYSID && msg.compid == PX4_COMPID &&
                     ack.command == MAV_CMD_DO_REPOSITION &&
-                    (!ack.target_component || ack.target_component == UAV_COMPID) &&
+                    (!ack.target_component || ack.target_component == BRIDGE_COMPID) &&
                     ack.result != MAV_RESULT_IN_PROGRESS) {
                     g_goto_result = ack.result == MAV_RESULT_ACCEPTED ? 0 :
                         ack.result == MAV_RESULT_TEMPORARILY_REJECTED ? 12 : 13;
@@ -220,8 +250,8 @@ void mav_poll(void)
 void mav_send_arm(int arm)
 {
     mavlink_message_t m;
-    mavlink_msg_command_long_pack(UAV_SYSID, UAV_COMPID, &m,
-                                  1, 1,                            /* target_system, target_component */
+    mavlink_msg_command_long_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m,
+                                  PX4_SYSID, PX4_COMPID,          /* target_system, target_component */
                                   MAV_CMD_COMPONENT_ARM_DISARM, 0, /* command, confirmation */
                                   arm ? 1.0f : 0.0f,               /* param1: 1=arm, 0=disarm */
                                   21196.0f,                        /* param2: force flag */
@@ -233,7 +263,7 @@ void mav_send_takeoff(int32_t alt_agl_cm)
     /* Same relative-home altitude as the ESP32 protocol; retain current XY/yaw. */
     float target_msl_m = g_home_msl_mm / 1000.0f + alt_agl_cm / 100.0f;
     mavlink_message_t m;
-    mavlink_msg_command_long_pack(UAV_SYSID, UAV_COMPID, &m, 1, 1,
+    mavlink_msg_command_long_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m, PX4_SYSID, PX4_COMPID,
                                   MAV_CMD_NAV_TAKEOFF, 0,
                                   0, 0, 0, NAN, NAN, NAN, target_msl_m);
     mav_send_message(&m);
@@ -242,8 +272,8 @@ void mav_send_takeoff(int32_t alt_agl_cm)
 void mav_send_land(void)
 {
     mavlink_message_t m;
-    mavlink_msg_command_long_pack(UAV_SYSID, UAV_COMPID, &m,
-                                  1, 1,
+    mavlink_msg_command_long_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m,
+                                  PX4_SYSID, PX4_COMPID,
                                   MAV_CMD_NAV_LAND, 0,
                                   0, 0, 0, NAN, NAN, NAN, 0); /* Land at current XY. */
     mav_send_message(&m);
@@ -253,7 +283,7 @@ void mav_send_hold_mode(void)
     mavlink_message_t m;
     /* PX4 main_mode=4 (AUTO), sub_mode=3 (LOITER) = POSCTL-like */
     uint32_t custom = (4u << 16) | (3u << 24);
-    mavlink_msg_set_mode_pack(UAV_SYSID, UAV_COMPID, &m, 1,
+    mavlink_msg_set_mode_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m, PX4_SYSID,
                               MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, custom);
     mav_send_message(&m);
 }
@@ -261,7 +291,7 @@ void mav_send_rtl(void)
 {
     mavlink_message_t m;
     uint32_t custom = (4u << 16) | (5u << 24); /* AUTO + AUTO_RTL */
-    mavlink_msg_set_mode_pack(UAV_SYSID, UAV_COMPID, &m, 1,
+    mavlink_msg_set_mode_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m, PX4_SYSID,
                               MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, custom);
     mav_send_message(&m);
 }
@@ -273,7 +303,7 @@ int mav_send_goto(int32_t lat_e7, int32_t lon_e7, int32_t alt_cm)
         return 12; /* ERR_BUSY: take off and acquire a valid position first. */
     mavlink_message_t m;
     /* A guided reposition works in PX4 Hold. A one-shot Offboard setpoint does not. */
-    mavlink_msg_command_int_pack(UAV_SYSID, UAV_COMPID, &m, 1, 1,
+    mavlink_msg_command_int_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m, PX4_SYSID, PX4_COMPID,
         MAV_FRAME_GLOBAL_INT, MAV_CMD_DO_REPOSITION, 0, 0,
         -1, MAV_DO_REPOSITION_FLAGS_CHANGE_MODE, 0,
         g_state.yaw_cdeg * (3.14159265f / 18000.0f),
@@ -303,7 +333,7 @@ void mav_send_set_mode(uint8_t mode)
         return;
     }
     mavlink_message_t m;
-    mavlink_msg_set_mode_pack(UAV_SYSID, UAV_COMPID, &m, 1,
+    mavlink_msg_set_mode_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m, PX4_SYSID,
                               MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, custom);
     mav_send_message(&m);
 }
@@ -320,7 +350,7 @@ static void mav_send_mission_item(int seq)
     const waypoint_t *w = &g_mission.wp[seq];
 
     mavlink_message_t m;
-    mavlink_msg_mission_item_int_pack(UAV_SYSID, UAV_COMPID, &m, 1, 1,
+    mavlink_msg_mission_item_int_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m, PX4_SYSID, PX4_COMPID,
                                       (uint16_t)seq,
                                       MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
                                       MAV_CMD_NAV_WAYPOINT,
@@ -342,7 +372,7 @@ void mav_mission_begin_upload(int count)
     g_mission.is_uploading = 1;
 
     mavlink_message_t m;
-    mavlink_msg_mission_count_pack(UAV_SYSID, UAV_COMPID, &m, 1, 1,
+    mavlink_msg_mission_count_pack(BRIDGE_SYSID, BRIDGE_COMPID, &m, PX4_SYSID, PX4_COMPID,
                                    (uint16_t)count,
                                    MAV_MISSION_TYPE_MISSION,
                                    0 /* opaque_id */);

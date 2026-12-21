@@ -47,7 +47,7 @@ typedef struct
     int16_t wind_cm_s;
 } telemetry_state_t;
 
-int mav_init(const char *px4_host, const char *px4_port);
+int mav_init(const char *px4_host, const char *bind_port, const char *remote_port);
 int mav_fd(void);
 void mav_poll(void);
 const telemetry_state_t *mav_get_state(void);

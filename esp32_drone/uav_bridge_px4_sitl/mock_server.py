@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mock server test uav_bridge. Ctrl+C để kill (test watchdog RTL)."""
+"""Mock server v1 test uav_bridge (auth, PING/PONG, lệnh, telemetry UDP)."""
 import socket, struct, hashlib, threading, time, sys, os
 
 MAGIC = 0xBEEF; VER = 0x01
@@ -10,15 +10,17 @@ MT_CMD_TAKEOFF = 0x10; MT_CMD_LAND = 0x11; MT_CMD_RTL = 0x12
 MT_CMD_GOTO = 0x13; MT_CMD_ARM = 0x14; MT_CMD_SET_MODE = 0x16
 MT_CMD_ACK = 0x17; MT_TELEMETRY = 0x20; MT_PING = 0x30; MT_PONG = 0x31
 
-SECRET = b"s3cr3t"; DEVICE_ID = b"uav-demo-1"
+SALT = bytes.fromhex("00112233445566778899aabbccddeeff")
+SECRET = b"sim-demo"; DEVICE_ID = b"uav01-sim"
 TELE_FMT = ">QiiihhhhhHBBBbhHHHH6x"    # 52 byte
 
 _tx = 0
 def nseq():
     global _tx; _tx += 1; return _tx
 
-def frame(mt, pl=b""):
-    return struct.pack(HDR, MAGIC, VER, mt, nseq(), len(pl)) + pl
+def frame(mt, pl=b"", seq=None):
+    if seq is None: seq = nseq()
+    return struct.pack(HDR, MAGIC, VER, mt, seq, len(pl)) + pl
 
 def recv_exact(s, n):
     buf = b""
@@ -46,14 +48,17 @@ def parse_tele(pl):
 def auth(sock):
     nonce = os.urandom(16)
     sock.sendall(frame(MT_AUTH_CHALLENGE, nonce))
-    mt, _, pl = read_frame(sock)
+    mt, req_seq, pl = read_frame(sock)
     if mt != MT_AUTH_REQ: raise ValueError(f"expected AUTH_REQ got {mt:#x}")
     role, idl = pl[0], pl[1]
     dev, dig = pl[2:2+idl], pl[2+idl:2+idl+32]
-    ok = role == 1 and dev == DEVICE_ID and dig == hashlib.sha256(nonce + SECRET).digest()
-    sock.sendall(frame(MT_AUTH_RES, struct.pack(">H", 0 if ok else 1) + (os.urandom(16) if ok else b"")))
+    key = hashlib.sha256(SALT + SECRET).digest()
+    ok = role == 1 and dev == DEVICE_ID and dig == hashlib.sha256(nonce + key).digest()
+    token = os.urandom(16)
+    sock.sendall(frame(MT_AUTH_RES, struct.pack(">H", 0 if ok else 1) + (token if ok else b""), req_seq))
     if not ok: raise ValueError("auth denied")
-    print(f"[auth] OK device={dev.decode()}")
+    print(f"[auth] OK device={dev.decode()} token={token.hex()}")
+    return token
 
 def parse_cmd(line):
     p = line.split()
@@ -89,14 +94,14 @@ def main():
     udp.bind(("0.0.0.0", port_udp))
     print(f"[server] TCP:{port_tcp} UDP:{port_udp} chờ UAV...")
     conn, addr = ls.accept(); print(f"[server] UAV từ {addr}")
-    auth(conn)
+    token = auth(conn)
 
     stop = threading.Event()
     def ping():
         while not stop.is_set():
             try: conn.sendall(frame(MT_PING))
             except OSError: break
-            time.sleep(1.0)
+            time.sleep(2.0)
     def tcp_rx():
         while not stop.is_set():
             try: mt, seq, pl = read_frame(conn)
@@ -112,7 +117,9 @@ def main():
             except OSError: break
             _, _, mt, _, plen = struct.unpack(HDR, data[:HDR_LEN])
             if mt != MT_TELEMETRY: continue
-            t = parse_tele(data[HDR_LEN:HDR_LEN+plen])
+            body = data[HDR_LEN:HDR_LEN+plen]
+            if len(body) != 16 + 52 or body[:16] != token: continue
+            t = parse_tele(body[16:])
             if t: print(f"[TELE] lat={t['lat']:.7f} lon={t['lon']:.7f} alt={t['alt']:.2f}m "
                         f"batt={t['batt']:.2f}V mode={t['mode']} sats={t['sats']} flags={t['flags']:#04x}")
 
