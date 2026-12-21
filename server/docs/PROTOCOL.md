@@ -149,3 +149,12 @@ Frontend riêng kết nối qua thành phần server `web_gateway.py`: HTTP API
 Xem [WEB_API.md](WEB_API.md). Phần này không thay đổi giao thức UAV hay firmware.
 
 SHA-256 và random dùng thư viện OpenSSL (`libssl-dev`, link `-lcrypto`).
+
+## CMD_CALIB: hiệu chỉnh gyro ESP32 (0x18)
+
+- USER gửi qua ROUTED_COMMAND, targets=1, inner opcode=0x18, payload rỗng.
+- Server kiểm tra payload, quản lý pending/sequence như các lệnh khác. Nhánh mô phỏng trả ERR_UNKNOWN_TYPE, không chuyển opcode mới tới bridge PX4.
+- ESP32 chỉ chấp nhận khi đã khởi tạo, có liên kết và DISARM; khi calib đang chạy, yêu cầu calib/ARM mới trả ERR_BUSY.
+- Worker gọi hàm calib gyro có sẵn. TCP heartbeat/UDP telemetry không đợi worker. ACK CMD_ACK có cmd_type=0x18 và sequence tương ứng chỉ được gửi khi worker hoàn tất: OK hoặc ERR_INTERNAL.
+- Giữ timeout chờ lệnh đủ cho hàm calib (mặc định command_ms=5000, hàm phần cứng chờ tối đa khoảng 2000 ms).
+- Đường HTTP client C: POST /api/cmd/calib với JSON {"targets":1}; SIM/BOTH bị HTTP 400. Phiên bản network-only chưa hiện thực calib từ xa, trả lỗi không hỗ trợ.

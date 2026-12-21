@@ -171,7 +171,7 @@ static void disconnect_client(server_t *s, int idx) {
             s->pending[i].owner = -1;
 }
 static int command_valid(uint8_t type, const uint8_t *p, uint32_t n) {
-    if (type == CMD_TAKEOFF || type == CMD_LAND || type == CMD_RTL || type == CMD_ARM)
+    if (type == CMD_TAKEOFF || type == CMD_LAND || type == CMD_RTL || type == CMD_ARM || type == CMD_CALIB)
         return n ? ERR_BAD_FRAME : OK;
     if (type == CMD_SET_MODE)
         return n == 1 && p[0] <= 2 ? OK : ERR_BAD_FRAME;
@@ -206,6 +206,7 @@ static int command_valid(uint8_t type, const uint8_t *p, uint32_t n) {
 static int forward_command(server_t *s, int branch, int owner, uint8_t type, uint32_t seq, const uint8_t *p,
                            uint32_t n) {
     drone_t *d = &s->drones[branch];
+    if (type == CMD_CALIB && branch != 0) return ERR_UNKNOWN_TYPE;
     if (d->client < 0 || s->clients[d->client].dead)
         return ERR_UAV_OFFLINE;
     if (d->have_sample && (d->last_flags & 4) && type != CMD_RTL) {
@@ -327,7 +328,8 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
     /* Target is carried by EACH command, never inferred from subscriptions or availability. */
     unsigned targets = 2; /* Legacy/unwrapped commands are simulation-only. */
     if (type == ROUTED_COMMAND) {
-        if (n < 2 || p[0] < 1 || p[0] > 3 || p[1] < CMD_TAKEOFF || p[1] > CMD_SET_MODE)
+        if (n < 2 || p[0] < 1 || p[0] > 3 ||
+            !((p[1] >= CMD_TAKEOFF && p[1] <= CMD_SET_MODE) || p[1] == CMD_CALIB))
             goto bad_payload;
         targets = p[0];
         type = p[1];
@@ -335,7 +337,7 @@ static void handle_message(server_t *s, client_t *c, uint8_t type, uint32_t seq,
         n -= 2;
     }
     /* PREPARATION ROUTING END */
-    if (type >= CMD_TAKEOFF && type <= CMD_SET_MODE) {
+    if ((type >= CMD_TAKEOFF && type <= CMD_SET_MODE) || type == CMD_CALIB) {
         int rc = command_valid(type, p, n);
         if (rc) { error_reply(s, c, seq, rc, "command rejected"); return; }
         /* Strip the User envelope: real ESP32 receives its unchanged v1 command. */

@@ -791,6 +791,10 @@ static uint32_t dispatch_simple_cmd(const char *path, const char *body, size_t b
     uav_mutex_lock(&g_state_mu);
     if (!g_client || !g_authenticated) goto done;
     if (!strcmp(path, "/api/cmd/arm")) type = UAV_OP_CMD_ARM;
+    else if (!strcmp(path, "/api/cmd/calib")) {
+        if (targets != 1) *out_bad_req = 1;
+        else type = UAV_OP_CMD_CALIB;
+    }
     else if (!strcmp(path, "/api/cmd/takeoff")) type = UAV_OP_CMD_TAKEOFF;
     else if (!strcmp(path, "/api/cmd/land")) type = UAV_OP_CMD_LAND;
     else if (!strcmp(path, "/api/cmd/rtl")) type = UAV_OP_CMD_RTL;

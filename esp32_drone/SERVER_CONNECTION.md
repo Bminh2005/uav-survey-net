@@ -29,7 +29,7 @@ Lệnh hỗ trợ: ARM toggle (chỉ ARM tại mặt đất; nếu đã armed th
 
 Giữ chính sách mất liên kết của phần cứng: không cập nhật trạng thái liên kết quá `FAILSAFE_TIMEOUT_MS` (500 ms) thì disarm và đặt độ cao mục tiêu về 0. Task mạng làm mới thời điểm này trong phiên server; phát hiện phiên im lặng theo heartbeat dùng timeout 6 giây trong `uav_link.c`, nên 500 ms không phải cam kết phát hiện đứt mạng đầu-cuối trong 500 ms.
 
-Không ánh xạ GPS GOTO/RTL/waypoint sang tọa độ local optical-flow: các lệnh này trả lỗi không hỗ trợ. Không thêm opcode CALIB/reset/PID tuning vào giao thức server. Các task telemetry/debug/tuning UDP gốc chỉ được build khi tắt `CONFIG_UAV_SERVER_CONTROL`; ở chế độ server chúng bị loại để tránh chiếm Wi-Fi/CPU và làm mất telemetry UDP.
+Không ánh xạ GPS GOTO/RTL/waypoint sang tọa độ local optical-flow: các lệnh này trả lỗi không hỗ trợ. Có lệnh CMD_CALIB (0x18) cho calib gyro khi DISARM; reset/PID tuning chưa được thêm vào giao thức server. Các task telemetry/debug/tuning UDP gốc chỉ được build khi tắt `CONFIG_UAV_SERVER_CONTROL`; ở chế độ server chúng bị loại để tránh chiếm Wi-Fi/CPU và làm mất telemetry UDP.
 
 Web/server mặc định chỉ gửi mô phỏng. Muốn kiểm tra board `uav01`, phải chọn **chỉ thật** rõ ràng; kiểm tra nhận lệnh khi tháo cánh trước. Không có GPS thì `lat/lon` và cờ GPS-fix để trống; vị trí optical-flow local được gửi trong reserved (`x_cm`/`y_cm`, flags bit4) và client hiển thị `LOCAL POS`, không giả làm GPS. Telemetry cũng gửi `battery_mv` và RSSI Wi-Fi.
 

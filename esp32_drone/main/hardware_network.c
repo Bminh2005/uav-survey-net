@@ -2,6 +2,7 @@
 #include "uav_link.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "flight_control.h"
@@ -15,7 +16,31 @@ static uav_state_t measured;
 static bool linked, landing, landed;
 static uint32_t land_started;
 static float land_height;
+enum { CALIB_IDLE, CALIB_RUNNING, CALIB_DONE };
+static int calibration_state;
+static uint16_t calibration_status;
 static uint32_t now_ms(void) { return esp_timer_get_time() / 1000ULL; }
+
+static void calibration_worker(void *arg) {
+    (void)arg;
+    esp_err_t result = state_estimator_calibrate_gyro();
+    portENTER_CRITICAL(&guard);
+    calibration_status = result == ESP_OK ? 0 : 13;
+    calibration_state = CALIB_DONE;
+    portEXIT_CRITICAL(&guard);
+    vTaskDelete(NULL);
+}
+
+bool uav_calibration_result(uint16_t *status) {
+    portENTER_CRITICAL(&guard);
+    bool ready = calibration_state == CALIB_DONE;
+    if (ready) {
+        *status = calibration_status;
+        calibration_state = CALIB_IDLE;
+    }
+    portEXIT_CRITICAL(&guard);
+    return ready;
+}
 
 void hardware_network_start(drone_setpoint_t *setpoint) {
     target = setpoint;
@@ -30,9 +55,25 @@ void uav_link_alive(bool alive) {
 }
 
 uint16_t uav_command(uint8_t type, const uint8_t *p, uint32_t n) {
+    if (type == 0x18) {
+        portENTER_CRITICAL(&guard);
+        uint16_t status = n ? 7 :
+            !linked || !measured.is_initialized || target->armed ||
+            calibration_state != CALIB_IDLE ? 12 : 0;
+        if (!status) calibration_state = CALIB_RUNNING;
+        portEXIT_CRITICAL(&guard);
+        if (status) return status;
+        if (xTaskCreate(calibration_worker, "gyro_calib", 4096, NULL, 3, NULL) != pdPASS) {
+            portENTER_CRITICAL(&guard);
+            calibration_state = CALIB_IDLE;
+            portEXIT_CRITICAL(&guard);
+            return 13;
+        }
+        return UAV_COMMAND_PENDING;
+    }
     uint16_t status = 0;
     portENTER_CRITICAL(&guard);
-    if (!linked || !measured.is_initialized) status = 12;
+    if (!linked || !measured.is_initialized || calibration_state != CALIB_IDLE) status = 12;
     else if ((type == 0x10 || type == 0x11 || type == 0x12 || type == 0x14) && n)
         status = 7;
     else if (type == 0x14) {

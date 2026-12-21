@@ -18,6 +18,7 @@ enum {
     CMD_WAYPOINT,
     CMD_SET_MODE,
     CMD_ACK,
+    CMD_CALIB = 0x18,
     TELEMETRY = 0x20,
     TELEMETRY_PUSH,
     SUBSCRIBE,

@@ -151,6 +151,16 @@ static int session_error(const char *reason) {
     ESP_LOGW(TAG, "Session ended: %s (errno=%d)", reason, errno);
     return -1;
 }
+/* Network-only samples do not implement hardware calibration. */
+__attribute__((weak)) bool uav_calibration_result(uint16_t *status) {
+    (void)status;
+    return false;
+}
+static int send_ack(int tcp, uint8_t type, uint32_t seq, uint16_t status) {
+    uint8_t ack[7];
+    put16(ack, status); ack[2] = type; put32(ack + 3, seq);
+    return send_frame(tcp, 0x17, seq, ack, sizeof(ack));
+}
 static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t token[16], uint32_t generation) {
     uint8_t rx[12 + MAX_PAYLOAD], packet[80];
     size_t used = 0;
@@ -159,6 +169,8 @@ static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t t
     uint64_t partial_since = 0;
     uint64_t last_udp_warning = 0;
     unsigned udp_dropped = 0;
+    bool calibration_pending = false;
+    uint32_t calibration_seq = 0;
     address.sin_port = htons(CONFIG_UAV_SERVER_UDP_PORT);
     while ((xEventGroupGetBits(wifi_events) & 1) &&
            generation == __atomic_load_n(&ip_generation, __ATOMIC_RELAXED) &&
@@ -194,11 +206,12 @@ static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t t
                 if (type == 0x30 && !n) {
                     if (send_frame(tcp, 0x31, seq, NULL, 0)) return session_error("send PONG");
                     last_ping = now_ms();
-                } else if (type >= 0x10 && type <= 0x16) {
-                    uint8_t ack[7];
-                    put16(ack, uav_command(type, rx + 12, n));
-                    ack[2] = type; put32(ack + 3, seq);
-                    if (send_frame(tcp, 0x17, seq, ack, sizeof(ack))) return session_error("send ACK");
+                } else if ((type >= 0x10 && type <= 0x16) || type == 0x18) {
+                    uint16_t status = type == 0x18 && calibration_pending ? 12 : uav_command(type, rx + 12, n);
+                    if (type == 0x18 && status == UAV_COMMAND_PENDING) {
+                        calibration_pending = true;
+                        calibration_seq = seq;
+                    } else if (send_ack(tcp, type, seq, status)) return session_error("send ACK");
                 } else {
                     /* This connection must only receive server heartbeats/commands. */
                     ESP_LOGW(TAG, "Unexpected server opcode=0x%02x length=%lu", type, (unsigned long)n);
@@ -210,6 +223,12 @@ static int session(int tcp, int udp, struct sockaddr_in address, const uint8_t t
             }
         }
         if (used && now_ms() - partial_since > 4500) return session_error("partial TCP frame timeout");
+        uint16_t calibration_status;
+        /* Consume stale results too, if a previous TCP session ended mid-calib. */
+        if (uav_calibration_result(&calibration_status) && calibration_pending) {
+            if (send_ack(tcp, 0x18, calibration_seq, calibration_status)) return session_error("send calibration ACK");
+            calibration_pending = false;
+        }
         uint64_t tx_now = now_ms();
         if (tx_now >= next_sample) {
             header(packet, 0x20, ++telem_seq, 68);

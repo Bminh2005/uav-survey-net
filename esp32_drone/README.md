@@ -214,7 +214,7 @@ Phần giao tiếp giữ phiên TCP khi một mẫu UDP gửi thất bại và t
 
 Nếu còn ngắt lặp, lấy serial log từ `Authenticated as uav01` đến `Session ended: ...` và log server cùng thời điểm. Ví dụ `UDP telemetry send failed errno=... dropped=...; TCP retained` nghĩa là lỗi gửi telemetry, còn TCP được giữ; cần kiểm tra UDP/firewall/tải Wi-Fi riêng. Log `Session ended: server closed TCP`, `server heartbeat timeout` hoặc `Wi-Fi IP changed` chỉ rõ nhánh cần kiểm tra tiếp. Không tăng timeout hay tắt failsafe phần cứng để che lỗi.
 
-Hỗ trợ ARM/DISARM, TAKEOFF, LAND, HOLD. GPS GOTO, RTL, waypoint và mode khác chưa có triển khai phần cứng, trả lỗi không hỗ trợ. Không thêm opcode CALIB/reset/PID tuning vào giao thức server.
+Hỗ trợ ARM/DISARM, TAKEOFF, LAND, HOLD. GPS GOTO, RTL, waypoint và mode khác chưa có triển khai phần cứng, trả lỗi không hỗ trợ. Có lệnh CMD_CALIB (0x18) cho calib gyro khi DISARM; reset/PID tuning chưa được thêm vào giao thức server.
 
 LAND ánh xạ trình tự của client phần cứng: 30 bước trong 3 giây giảm setpoint đến 5 cm, chờ 0,5 giây rồi disarm. Trạng thái landed ở đây là hoàn tất trình tự, không phải tín hiệu tiếp đất độc lập.
 
@@ -272,3 +272,17 @@ Tham khảo [Microsoft: WSL mirrored mode networking](https://learn.microsoft.co
 - `main/network_main.c`: chế độ network-only, không chạy motor.
 - `sdkconfig.hardware.defaults`: chọn build phần cứng với điều khiển server.
 - [SERVER_CONNECTION.md](SERVER_CONNECTION.md): ghi chú kiến trúc và phạm vi tích hợp.
+
+## Calib gyro từ web C
+
+Cập nhật đồng bộ server, web client C và firmware từ nhánh tích hợp. Server/web cũ chưa nhận CMD_CALIB; chỉ flash firmware mới là chưa đủ.
+
+1. Server: pull nhánh tích hợp, `cd server`, `make`, chạy lại `./bin/uav_server config/server.conf`.
+2. Web C: pull, `cd user/client_c`, `make web`, chạy lại `./build/uav_gcs_web --port 8088 --web web/index.html`, tải lại trang.
+3. ESP32: pull, build và flash lại bằng cấu hình phần cứng như các bước trên.
+4. Chọn **Nguồn hiển thị: ESP32 thật** và **Gửi lệnh tới: Chỉ thật**. DISARM, đặt drone cố định và giữ yên.
+5. Bấm **Calib gyro** và chờ ACK hoàn tất. Nút bị khóa khi đang ARM, không có telemetry mới hoặc đang calib. Không chạy motor trong lúc calib.
+
+CMD_CALIB dùng opcode 0x18, payload rỗng và chỉ nhánh thật. Firmware gọi nguyên hàm `state_estimator_calibrate_gyro()` bằng worker riêng; heartbeat và telemetry vẫn chạy. ACK OK chỉ gửi khi hàm trả ESP_OK; ERR_INTERNAL báo hàm calib thất bại/timeout, ERR_BUSY khi đang ARM hoặc đang có calib khác. Không coi ACK OK là kết quả kiểm định độ chính xác cảm biến: vẫn phải giữ drone yên và kiểm tra số đo sau calib.
+
+Khi chọn UAV thật hoặc gửi đồng thời, web ẩn RTL, các nút mode, điều hướng và waypoint. Chế độ chỉ mô phỏng vẫn có các chức năng này. Nhãn **Đích** ở cụm lệnh bay cho biết nơi nhận lệnh; nguồn hiển thị và đích gửi vẫn là hai lựa chọn độc lập, mặc định gửi mô phỏng.

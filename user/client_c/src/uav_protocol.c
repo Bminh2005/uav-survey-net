@@ -631,6 +631,7 @@ const char *uav_proto_opcode_name(uint8_t opcode) {
         case UAV_OP_CMD_WAYPOINT:   return "CMD_WAYPOINT";
         case UAV_OP_CMD_SET_MODE:   return "CMD_SET_MODE";
         case UAV_OP_CMD_ACK:        return "CMD_ACK";
+        case UAV_OP_CMD_CALIB:      return "CMD_CALIB";
         case UAV_OP_TELEMETRY:      return "TELEMETRY";
         case UAV_OP_TELEMETRY_PUSH: return "TELEMETRY_PUSH";
         case UAV_OP_SUBSCRIBE:      return "SUBSCRIBE";

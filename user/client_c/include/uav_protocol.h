@@ -33,6 +33,7 @@ typedef enum {
     UAV_OP_CMD_WAYPOINT   = 0x15,
     UAV_OP_CMD_SET_MODE   = 0x16,
     UAV_OP_CMD_ACK        = 0x17,
+    UAV_OP_CMD_CALIB      = 0x18,
 
     UAV_OP_TELEMETRY      = 0x20,
     UAV_OP_TELEMETRY_PUSH = 0x21,

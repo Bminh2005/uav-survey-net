@@ -812,8 +812,9 @@ uint32_t uav_client_send_targeted(uav_client_t *c, uint8_t targets, uint8_t type
     uint8_t routed[2 + 2 + UAV_MAX_WAYPOINTS * UAV_WAYPOINT_SIZE];
     char desc[192];
     uint32_t seq;
-    if (!c || targets < 1 || targets > 3 || type < UAV_OP_CMD_TAKEOFF ||
-        type > UAV_OP_CMD_SET_MODE || size > sizeof(routed) - 2 || (size && !payload))
+    if (!c || targets < 1 || targets > 3 ||
+        !((type >= UAV_OP_CMD_TAKEOFF && type <= UAV_OP_CMD_SET_MODE) || type == UAV_OP_CMD_CALIB) ||
+        size > sizeof(routed) - 2 || (size && !payload))
         return 0;
     routed[0] = targets;
     routed[1] = type;
