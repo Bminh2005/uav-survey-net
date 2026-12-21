@@ -96,7 +96,7 @@ static void gyro_notch_update(float throttle, float fs)
 // --- BIAS ACCEL WORLD (online tunable qua pid_tune) ---
 static float s_acc_bias_x = 0.0334;
 static float s_acc_bias_y = 0.0141;
-static bool s_acc_bias_auto = false; // true = low-pass tự động, false = giữ manual
+static bool s_acc_bias_auto = true; // true = low-pass tự động, false = giữ manual
 static bool s_acc_bias_init = true;
 static flow_debug_t s_flow_dbg = {0};
 
