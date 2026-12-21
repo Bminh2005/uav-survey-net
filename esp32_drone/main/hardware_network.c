@@ -29,7 +29,8 @@ static void begin_landing_locked(float height) {
     target->z_target = land_height;
     target->vx_target = target->vy_target = target->yaw_rate_target = 0;
     if (measured.is_initialized) {
-        target->x_target = measured.x;
+        /* flight_control dùng +x_target = tiến; EKF x ngược dấu (+ = phía sau). */
+        target->x_target = -measured.x;
         target->y_target = measured.y;
         target->pos_target_valid = true;
     }
@@ -144,7 +145,7 @@ uint16_t uav_command(uint8_t type, const uint8_t *p, uint32_t n) {
         if (!target->armed || landing || target->z_target > 0.01f) status = 12;
         else {
             target->z_target = CONFIG_UAV_TAKEOFF_CM / 100.0f;
-            target->x_target = measured.x;
+            target->x_target = -measured.x;
             target->y_target = measured.y;
             target->pos_target_valid = true;
             landed = false;
@@ -160,7 +161,7 @@ uint16_t uav_command(uint8_t type, const uint8_t *p, uint32_t n) {
         else if (landing) status = 12;
         else {
             target->vx_target = target->vy_target = target->yaw_rate_target = 0;
-            target->x_target = measured.x;
+            target->x_target = -measured.x;
             target->y_target = measured.y;
             target->pos_target_valid = true;
         }
@@ -233,6 +234,7 @@ void uav_telemetry(uint8_t p[52]) {
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) p[35] = (uint8_t)ap.rssi;
     /* Local optical-flow position: not GPS, GPS-fix flag stays clear. */
-    put16(p + 46, (uint16_t)scaled(s.x, 100, -32768, 32767));
+    /* Giữ quy ước người dùng +x = tiến, +y = phải như flight_control/sample. */
+    put16(p + 46, (uint16_t)scaled(-s.x, 100, -32768, 32767));
     put16(p + 48, (uint16_t)scaled(s.y, 100, -32768, 32767));
 }

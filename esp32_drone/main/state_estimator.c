@@ -94,8 +94,8 @@ static void gyro_notch_update(float throttle, float fs)
 }
 
 // --- BIAS ACCEL WORLD (online tunable qua pid_tune) ---
-static float s_acc_bias_x = 0.0334;
-static float s_acc_bias_y = 0.0141;
+static float s_acc_bias_x = 0.0f;
+static float s_acc_bias_y = 0.0f;
 static bool s_acc_bias_auto = true; // true = low-pass tự động, false = giữ manual
 static bool s_acc_bias_init = true;
 static flow_debug_t s_flow_dbg = {0};
@@ -691,6 +691,7 @@ static void sensor_monitor_task(void *pvParameters)
         float current_roll = 0.0f, current_pitch = 0.0f, current_yaw = 0.0f;
         float current_gx = 0.0f, current_gy = 0.0f;
         float raw_vx_flow = 0.0f, raw_vy_flow = 0.0f; // diagnostic (pre-EKF flow)
+        float vx_world_flow = 0.0f, vy_world_flow = 0.0f;
         bool state_valid = false;
 
         // BỔ SUNG: Đọc thêm current_yaw (đơn vị: Radian)
@@ -779,6 +780,8 @@ static void sensor_monitor_task(void *pvParameters)
             // Tránh update với vận tốc 0 khi PMW3901 báo không có chuyển động.
             if (flow_valid)
             {
+                vx_world_flow = vx_world_meas;
+                vy_world_flow = vy_world_meas;
                 flow_filter_update(vx_world_meas, vy_world_meas, pmw_motion.squal);
                 s_flow_dbg.upd++;
             }
@@ -787,6 +790,8 @@ static void sensor_monitor_task(void *pvParameters)
         if (est_z < 0.07f)
         {
             flow_filter_zero_velocity();
+            vx_world_flow = 0.0f;
+            vy_world_flow = 0.0f;
         }
 
         pos2d_estimate_t pos2d = {0};
@@ -799,10 +804,11 @@ static void sensor_monitor_task(void *pvParameters)
             s_uav_state.vz = est_vz;
             s_uav_state.dist_mm = distance_mm;
 
-            s_uav_state.x = pos2d.x;   // Pos X World (m)
-            s_uav_state.y = pos2d.y;   // Pos Y World (m)
-            s_uav_state.vx = pos2d.vx; // Vel X World (m/s)
-            s_uav_state.vy = pos2d.vy; // Vel Y World (m/s)
+            s_uav_state.x = pos2d.x; // Pos X World (m)
+            s_uav_state.y = pos2d.y; // Pos Y World (m)
+            // Dùng vận tốc flow trực tiếp cho vòng velocity; EKF vẫn cung cấp vị trí x/y.
+            s_uav_state.vx = vx_world_flow; // Vel X World (m/s)
+            s_uav_state.vy = vy_world_flow; // Vel Y World (m/s)
             s_uav_state.flow_raw_vx = raw_vx_flow;
             s_uav_state.flow_raw_vy = raw_vy_flow;
             s_uav_state.squal = pmw_motion.squal;
