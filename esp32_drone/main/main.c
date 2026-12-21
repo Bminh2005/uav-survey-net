@@ -25,31 +25,6 @@ static const char *TAG = "MAIN_SYSTEM";
 // Nếu board của bạn có LED xanh ở GPIO khác, đổi số này.
 #define STATUS_LED_GPIO GPIO_NUM_2
 
-static TaskHandle_t s_status_led_task = NULL;
-
-static void status_led_blink_task(void *arg)
-{
-    (void)arg;
-    for (;;)
-    {
-        uint32_t count = 0;
-        xTaskNotifyWait(0, 0xFFFFFFFFu, &count, portMAX_DELAY);
-        for (uint32_t i = 0; i < count; i++)
-        {
-            gpio_set_level(STATUS_LED_GPIO, 1);
-            vTaskDelay(pdMS_TO_TICKS(150));
-            gpio_set_level(STATUS_LED_GPIO, 0);
-            vTaskDelay(pdMS_TO_TICKS(150));
-        }
-    }
-}
-
-void uav_status_led_blink(unsigned count)
-{
-    if (s_status_led_task && count)
-        xTaskNotify(s_status_led_task, (uint32_t)count, eSetValueWithOverwrite);
-}
-
 static void status_led_init(void)
 {
     gpio_config_t io = {
@@ -61,11 +36,8 @@ static void status_led_init(void)
     };
     gpio_config(&io);
     gpio_set_level(STATUS_LED_GPIO, 0);
-    if (xTaskCreate(status_led_blink_task, "status_led", 2048, NULL, 2, &s_status_led_task) != pdPASS)
-        s_status_led_task = NULL;
 }
 
-#ifndef CONFIG_UAV_SERVER_CONTROL
 // Nháy LED 2 phát rồi reset ESP32 (được gọi từ task UDP)
 static void system_reset_with_led(void)
 {
@@ -83,7 +55,6 @@ static void system_reset_with_led(void)
     ESP_LOGW(TAG, "Rebooting ESP32 now...");
     esp_restart();
 }
-#endif /* CONFIG_UAV_SERVER_CONTROL */
 
 // === BIẾN TRẠNG THÁI TOÀN CỤC ===
 static uav_state_t s_uav_state = {0};
@@ -562,7 +533,6 @@ static void stabilizer_task(void *pvParameters)
     }
 }
 
-#ifndef CONFIG_UAV_SERVER_CONTROL
 // === CORE 0: UDP PID PARAM TUNING (port 8887) ===
 // Packet: <uint8 param_id, float value> (5 bytes)
 static void udp_param_task(void *pvParameters)
@@ -601,7 +571,6 @@ static void udp_param_task(void *pvParameters)
         }
     }
 }
-#endif /* CONFIG_UAV_SERVER_CONTROL */
 
 void app_main(void)
 {
@@ -618,9 +587,9 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
 
     // 2. Bật Wi-Fi: STA (router) hoặc AP (không router) theo WIFI_USE_AP
-#if !defined(CONFIG_UAV_SERVER_CONTROL) && WIFI_USE_AP
+#if WIFI_USE_AP
     wifi_init_ap();
-#elif !defined(CONFIG_UAV_SERVER_CONTROL)
+#else
     wifi_init_sta();
 #endif
 
@@ -639,7 +608,6 @@ void app_main(void)
     xTaskCreatePinnedToCore(udp_param_task, "udp_param_task", 4096, NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(udp_tx_telemetry_task, "udp_tx_task", 4096, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(udp_state_streamer_task, "udp_state_task", 4096, NULL, 4, NULL, 0);
-#endif
 
     // 5. Task duy nhất trên CORE 1 (APP_CPU) - Ưu tiên tuyệt đối cho điều khiển real-time
     xTaskCreatePinnedToCore(stabilizer_task, "stabilizer_task", 4096, NULL, 7, NULL, 1);
