@@ -145,6 +145,7 @@ class TelemetryFlags(IntFlag):
     GPS_FIX = 0x02
     RTL_ACTIVE = 0x04
     LOW_BATTERY = 0x08
+    LOCAL_POS = 0x10
 
 
 class EventCode(IntEnum):
@@ -528,7 +529,9 @@ class TelemetryPayload:
         offset 40: u16 pressure_x10hpa (0.1 hPa)
         offset 42: u16 pm25_ugm3 (µg/m³)
         offset 44: u16 wind_cm_s (cm/s)
-        offset 46: byte[6] reserved (gửi 0)
+        offset 46: i16 x_cm (vị trí local X ước tính, cm; hợp lệ khi flags bit4)
+        offset 48: i16 y_cm (vị trí local Y ước tính, cm)
+        offset 50: byte[2] reserved (gửi 0)
     """
     timestamp_ms: int = 0
     lat_e7: int = 0
@@ -613,6 +616,18 @@ class TelemetryPayload:
     @property
     def is_low_battery(self) -> bool:
         return bool(self.flags & TelemetryFlags.LOW_BATTERY)
+
+    @property
+    def x_cm(self) -> int:
+        return struct.unpack_from(">h", self.reserved, 0)[0]
+
+    @property
+    def y_cm(self) -> int:
+        return struct.unpack_from(">h", self.reserved, 2)[0]
+
+    @property
+    def has_local_position(self) -> bool:
+        return bool(self.flags & TelemetryFlags.LOCAL_POS)
 
     @property
     def battery_percent(self) -> int:

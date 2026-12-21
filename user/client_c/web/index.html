@@ -837,6 +837,7 @@
   const FLAG_GPS_FIX = 0x02;
   const FLAG_RTL_ACTIVE = 0x04;
   const FLAG_LOW_BATTERY = 0x08;
+  const FLAG_LOCAL_POS = 0x10;
   const MODE_RTL = 3;
 
   const state = {
@@ -852,6 +853,7 @@
     targetAltCm: 10,
     uavMode: 0,
     uavFlags: 0,
+    localPosValid: false,
     homeLatE7: 0,
     homeLonE7: 0,
     homeLocked: false,
@@ -863,7 +865,7 @@
   };
 
   const viewKeys = ["uavLatE7", "uavLonE7", "uavAltCm", "uavYawDeg", "currentAltCm",
-    "uavMode", "uavFlags", "homeLatE7", "homeLonE7", "homeLocked", "trail"];
+    "uavMode", "uavFlags", "localPosValid", "homeLatE7", "homeLonE7", "homeLocked", "trail"];
   const branchViews = [1, 2].map(() => Object.fromEntries(viewKeys.map(k =>
     [k, k === "trail" ? [] : state[k]])));
   const branchData = [null, null];
@@ -985,10 +987,32 @@
     const view = branchViews[branch - 1];
     branchData[branch - 1] = t;
     branchSeen[branch - 1] = Date.now();
-    const validPosition = Boolean(t.flags & FLAG_GPS_FIX) &&
+    const validGps = Boolean(t.flags & FLAG_GPS_FIX) &&
       Number.isInteger(t.lat_e7) && Math.abs(t.lat_e7) <= 900000000 &&
       Number.isInteger(t.lon_e7) && Math.abs(t.lon_e7) <= 1800000000;
-    if (validPosition) {
+    const localPos = Boolean(t.flags & FLAG_LOCAL_POS) &&
+      Number.isInteger(t.x_cm) && Math.abs(t.x_cm) <= 32767 &&
+      Number.isInteger(t.y_cm) && Math.abs(t.y_cm) <= 32767;
+    const validPosition = localPos || validGps;
+    if (localPos) {
+      // Optical-flow position is local cm; keep HOME at (0,0) and map through e7.
+      if (!view.homeLocked || !view.localPosValid) {
+        view.homeLatE7 = 0;
+        view.homeLonE7 = 0;
+        view.homeLocked = true;
+        view.trail = [];
+      }
+      view.localPosValid = true;
+      view.uavLatE7 = Math.max(-900000000, Math.min(900000000, Math.round(t.y_cm / CM_PER_E7_LAT)));
+      view.uavLonE7 = Math.max(-1800000000, Math.min(1800000000, Math.round(t.x_cm / CM_PER_E7_LAT)));
+    } else if (validGps) {
+      if (!view.homeLocked || view.localPosValid) {
+        view.homeLatE7 = t.lat_e7;
+        view.homeLonE7 = t.lon_e7;
+        view.homeLocked = true;
+        view.trail = [];
+      }
+      view.localPosValid = false;
       view.uavLatE7 = t.lat_e7;
       view.uavLonE7 = t.lon_e7;
     }
@@ -999,23 +1023,17 @@
     view.uavMode = t.flight_mode;
     view.uavFlags = t.flags;
 
-    // Lock the origin only after a valid fix; never move it with GPS noise.
-    if (validPosition && !view.homeLocked) {
-      view.homeLatE7 = t.lat_e7;
-      view.homeLonE7 = t.lon_e7;
-      view.homeLocked = true;
-      view.trail = [];
-    }
-
     const last = view.trail[view.trail.length - 1];
-    if (validPosition && (!last || last[0] !== t.lat_e7 || last[1] !== t.lon_e7)) {
-      view.trail.push([t.lat_e7, t.lon_e7]);
+    if (validPosition && (!last || last[0] !== view.uavLatE7 || last[1] !== view.uavLonE7)) {
+      view.trail.push([view.uavLatE7, view.uavLonE7]);
       if (view.trail.length > 400) view.trail.shift();
     }
 
     if (branch !== state.selectedBranch) return;
     for (const key of viewKeys) state[key] = view[key];
-    const [dxCm, dyCm] = e7ToCm(state.uavLatE7, state.uavLonE7, state.homeLatE7, state.homeLonE7);
+    const [gpsDxCm, gpsDyCm] = e7ToCm(state.uavLatE7, state.uavLonE7, state.homeLatE7, state.homeLonE7);
+    const dxCm = localPos ? t.x_cm : gpsDxCm;
+    const dyCm = localPos ? t.y_cm : gpsDyCm;
     const xStr = `${dxCm >= 0 ? "+" : ""}${Math.round(dxCm)}`;
     const yStr = `${dyCm >= 0 ? "+" : ""}${Math.round(dyCm)}`;
 
@@ -1038,8 +1056,8 @@
 
     const gpsFix = Boolean(t.flags & FLAG_GPS_FIX);
     const gpsBadge = el("gpsBadge");
-    gpsBadge.textContent = gpsFix ? "GPS FIX" : "NO GPS";
-    gpsBadge.className = "chip " + (gpsFix ? "gps-ok" : "gps-no");
+    gpsBadge.textContent = localPos ? "LOCAL POS" : gpsFix ? "GPS FIX" : "NO GPS";
+    gpsBadge.className = "chip " + ((localPos || gpsFix) ? "gps-ok" : "gps-no");
 
     el("satsBadge").textContent = `Sats: ${t.satellites}`;
     el("rssiBadge").textContent = `RSSI: ${t.rssi} dBm`;
@@ -1072,7 +1090,7 @@
         ? `${branchNames[i]}: chưa có telemetry`
         : `${branchNames[i]}: ${age > 3000 ? "MẤT TELEMETRY" : "đang nhận"} · ` +
           `${(t.alt_cm / 100).toFixed(2)} m · yaw ${(t.yaw_cdeg / 100).toFixed(1)}° · ` +
-          `${t.flags & FLAG_GPS_FIX ? "GPS FIX" : "không có GPS"}`;
+          `${t.flags & FLAG_LOCAL_POS ? "LOCAL POS" : t.flags & FLAG_GPS_FIX ? "GPS FIX" : "không có GPS"}`;
     }
   }
 
@@ -1388,9 +1406,11 @@
     state.homeLatE7 = 0;
     state.homeLonE7 = 0;
     state.homeLocked = false;
+    state.localPosValid = false;
     state.trail = [];
     for (let i = 0; i < 2; i++) {
       branchViews[i].homeLocked = false;
+      branchViews[i].localPosValid = false;
       branchViews[i].trail = [];
       branchData[i] = null;
       branchSeen[i] = 0;

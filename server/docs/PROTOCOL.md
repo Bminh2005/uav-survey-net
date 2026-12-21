@@ -15,6 +15,8 @@ Server không điều khiển phần cứng hoặc tự chạy mô phỏng bay.
    Đây là thay đổi công thức xác thực, các đầu UAV/User phải dùng cùng công thức.
 2. Các trường telemetry trong PDF cộng lại thành **50 byte**, dù đặc tả ghi 52.
    Giữ kích thước 52 byte bằng cách dùng **reserved[6]** thay cho reserved[4].
+   Bản mở rộng vị trí local dùng 4 byte đầu của reserved[6] cho `x_cm`/`y_cm`
+   (i16 big-endian, xem bảng layout bên dưới) khi flags bit4 bật; 2 byte cuối vẫn 0.
 3. PDF yêu cầu kiểm tra session token UDP nhưng chưa đặt token vào payload.
    Datagram UAV dùng `header | session_token[16] | telemetry[52]`:
    payload_len=68, toàn gói=80 byte. TCP TELEMETRY_PUSH chỉ mang telemetry[52].
@@ -86,9 +88,15 @@ GOTO dùng cùng miền tọa độ. UAV chịu trách nhiệm thực thi missio
 | 32/33/34/35 | u8/u8/u8/i8 | flight_mode / flags / satellites / rssi |
 | 36 | i16 | temp_cdeg |
 | 38/40/42/44 | u16 | humidity_cpct / pressure_x10hpa / pm25_ugm3 / wind_cm_s |
-| 46 | byte[6] | reserved, gửi 0 |
+| 46 | i16 | x_cm: vị trí local X ước tính (cm), dùng khi flags bit4 bật |
+| 48 | i16 | y_cm: vị trí local Y ước tính (cm), dùng khi flags bit4 bật |
+| 50 | byte[2] | reserved, gửi 0 |
 
-Flags: bit0 armed, bit1 GPS fix, bit2 RTL active, bit3 low battery.
+Flags: bit0 armed, bit1 GPS fix, bit2 RTL active, bit3 low battery,
+bit4 local position valid (`x_cm`/`y_cm` có ý nghĩa). Vùng reserved trước đây
+gửi 0; nay 4 byte đầu mang vị trí local theo số nguyên 16-bit big-endian có dấu,
+giữ nguyên kích thước telemetry 52 byte để tương thích ngược. UAV không có GPS
+để bit1 bằng 0 và lat/lon bằng 0, chỉ bật bit4.
 Server nhận UDP chỉ khi UAV TCP đang xác thực, IP trùng và token hợp lệ.
 Gói sai, trùng hoặc cũ bị bỏ; seq uint32 xử lý cả wrap-around, đếm khoảng mất mẫu.
 Đây là session binding, không phải mã hóa hay MAC chống sửa nội dung datagram.

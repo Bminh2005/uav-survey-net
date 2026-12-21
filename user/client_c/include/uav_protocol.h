@@ -135,7 +135,7 @@ typedef struct {
     uint8_t  flags;
     uint8_t  satellites;
     int8_t   rssi;
-    uint8_t  reserved[6];
+    uint8_t  reserved[6]; /* [0..1]=x_cm i16, [2..3]=y_cm i16 khi flags bit4; [4..5]=0 */
     uint8_t  _pad[4];
 } uav_telemetry_t;
 

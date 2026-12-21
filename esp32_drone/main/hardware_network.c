@@ -3,6 +3,7 @@
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "flight_control.h"
 #include <math.h>
 #include <string.h>
@@ -130,6 +131,7 @@ void uav_telemetry(uint8_t p[52]) {
     portENTER_CRITICAL(&guard);
     uav_state_t s = measured;
     bool armed = target->armed, descending = landing, on_ground = landed;
+    bool local_valid = s.is_initialized;
     portEXIT_CRITICAL(&guard);
     memset(p, 0, 52);
     struct timeval tv;
@@ -143,7 +145,12 @@ void uav_telemetry(uint8_t p[52]) {
     if (yaw < 0) yaw += 360;
     put16(p + 24, scaled(yaw, 100, 0, 35999));
     put16(p + 28, scaled(hypotf(s.vx, s.vy), 100, 0, 65535));
+    put16(p + 30, (uint16_t)scaled(battery_read_voltage(), 1000, 0, 65535));
     p[32] = descending ? 4 : armed ? 2 : on_ground ? 6 : 0;
-    p[33] = armed ? 1 : 0;
-    /* Local optical-flow x/y are not GPS coordinates: leave GPS-fix clear. */
+    p[33] = (armed ? 1 : 0) | (local_valid ? 0x10 : 0);
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) p[35] = (uint8_t)ap.rssi;
+    /* Local optical-flow position: not GPS, GPS-fix flag stays clear. */
+    put16(p + 46, (uint16_t)scaled(s.x, 100, -32768, 32767));
+    put16(p + 48, (uint16_t)scaled(s.y, 100, -32768, 32767));
 }

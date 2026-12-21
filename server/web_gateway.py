@@ -51,6 +51,17 @@ def read_accounts(path):
     return accounts
 
 
+def battery_percent(battery_mv):
+    """1S LiPo 3300..4200mV, 3S 10500..12600mV; giong uav_proto_battery_percent."""
+    if battery_mv == 0:
+        return 0
+    if battery_mv < 5000:
+        pct = (battery_mv - 3300.0) / 9.0
+    else:
+        pct = (battery_mv - 10500.0) / 21.0
+    return int(max(0.0, min(100.0, pct)) + 0.5)
+
+
 def decode_telemetry(data, seq=0, home=None):
     if len(data) != 52:
         raise ValueError('invalid telemetry size')
@@ -58,21 +69,32 @@ def decode_telemetry(data, seq=0, home=None):
     roll, pitch, yaw, heading, speed, battery = struct.unpack_from('>hhHHHH', data, 20)
     mode, flags, satellites, rssi = struct.unpack_from('>BBBb', data, 32)
     temp, humidity, pressure, pm25, wind = struct.unpack_from('>hHHHH', data, 36)
+    x_cm, y_cm = struct.unpack_from('>hh', data, 46)
+    local_pos_valid = bool(flags & 0x10)
     lat, lon = lat_e7 / 1e7, lon_e7 / 1e7
     home_lat, home_lon = home or (0, 0)
     # mode preserves the original web's display enum; flight_mode is the v1 enum.
     legacy_mode = 2 if mode == 3 else 3 if mode == 6 else 0 if mode == 0 else 1
+    if local_pos_valid:
+        # Optical-flow local position in cm; GPS fields stay zero on GPS-less UAV.
+        dx_cm, dy_cm = float(x_cm), float(y_cm)
+    else:
+        dx_cm = (lon - home_lon) * 11132000 * math.cos(math.radians(home_lat))
+        dy_cm = (lat - home_lat) * 11132000
     return {
         'seq': seq, 'timestamp_ms': stamp, 'lat': lat, 'lon': lon,
         'alt': alt_cm / 100, 'roll': roll / 100, 'pitch': pitch / 100,
         'yaw': yaw / 100, 'heading': heading / 100, 'speed': speed / 100,
-        'battery_mv': battery, 'battery': round(max(0, min(100, (battery - 10500) / 21))),
+        'battery_mv': battery, 'battery': battery_percent(battery),
         'mode': legacy_mode, 'flight_mode': mode, 'flags': flags,
         'satellites': satellites, 'rssi': rssi, 'temperature': temp / 100,
         'humidity': humidity / 100, 'pressure_hpa': pressure / 10,
         'pm25': pm25, 'wind': wind / 100,
-        'dx_cm': (lon - home_lon) * 11132000 * math.cos(math.radians(home_lat)),
-        'dy_cm': (lat - home_lat) * 11132000,
+        'x_cm': x_cm if local_pos_valid else 0,
+        'y_cm': y_cm if local_pos_valid else 0,
+        'local_pos_valid': local_pos_valid,
+        'dx_cm': dx_cm,
+        'dy_cm': dy_cm,
     }
 
 

@@ -192,7 +192,10 @@ Trước khi ARM:
 3. Thay đổi khoảng cách cảm biến độ cao, kiểm tra số đo độ cao.
 4. Quan sát dữ liệu cập nhật liên tục trong vài chục giây.
 
-Firmware chưa cung cấp GPS; không thấy drone di chuyển trên radar GPS không đồng nghĩa mất kết nối. Tọa độ optical-flow local không được giả làm GPS.
+Firmware chưa cung cấp GPS. Vị trí optical-flow local (`x_cm`/`y_cm`) được gửi trong
+4 byte reserved của telemetry kèm flags bit4; radar hiển thị `LOCAL POS`. `lat/lon`
+GPS và cờ GPS-fix vẫn để trống, không giả vị trí local thành GPS. Telemetry cũng gửi
+điện áp pin (`battery_mv`, client quy đổi 1S/3S) và RSSI Wi-Fi.
 
 Khi đã tháo cánh:
 
@@ -228,7 +231,7 @@ Mất cập nhật liên kết quá 500 ms thì disarm/đặt z_target về 0 th
 | ERR_BUSY | Trạng thái không cho phép lệnh, ví dụ TAKEOFF chưa ARM |
 | RTL/GOTO trả không hỗ trợ | Giới hạn firmware hiện tại |
 
-Không chạy đồng thời bộ nhận điều khiển UDP 8888 với điều khiển server. Tắt tùy chọn server để dùng lại đường UDP gốc. Các task debug/tuning UDP gốc vẫn được giữ theo nhánh phần cứng.
+Không chạy đồng thời bộ nhận điều khiển UDP 8888 với điều khiển server. Tắt tùy chọn server để dùng lại đường UDP gốc. Các task debug/tuning UDP cũ chỉ được build khi tắt server control; ở chế độ server chúng bị loại để tránh chiếm Wi-Fi/làm mất telemetry UDP.
 
 ## 11. Nếu server chạy Windows + WSL2
 
